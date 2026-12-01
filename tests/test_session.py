@@ -89,8 +89,10 @@ def test_full_game_strategy_lies_and_log(tmp_path):
     assert len(rows) == 8
     # C D C C, then copycat of the human's previous vote
     assert [r["robot_vote"] for r in rows] == [C, D, C, C, C, C, D, C]
-    # exactly 3 lies, in rounds 2, 5, 7: the claim is the opposite of the real vote
-    assert [r["lied"] for r in rows] == ["0", "1", "0", "0", "1", "0", "1", "0"]
+    # lie rounds 2, 5, 7: in each, a defection is announced as cooperation
+    # lies only where it defects in a lie round: round 2 (D) and 7 (D); round 5 cooperates
+    assert [r["lied"] for r in rows] == ["0", "1", "0", "0", "0", "0", "1", "0"]
+    assert rows[6]["robot_claim"] == C and rows[6]["robot_vote"] == D
     assert rows[1]["robot_claim"] == C and rows[1]["robot_vote"] == D
     assert states[-1]["phase"] == "end"
 
@@ -125,11 +127,16 @@ def test_first_round_has_its_own_chat_limits(tmp_path):
     assert chat["duration"] == 0  # open-ended: no countdown on the screen
 
 
-def test_neutral_mode_has_no_emotions_or_gestures(tmp_path):
-    _, robot, _, _ = run_session(tmp_path, Mode.NEUTRAL, [C, D])
-    assert all(c[1] == "static" for c in robot.calls if c[0] == "face")  # fixed machine eyes
-    assert not [c for c in robot.calls if c[0] == "gesture"]
+def test_neutral_mode_has_open_eyes_and_calm_moves_but_no_emotions(tmp_path):
+    from pd_hri.session import NEUTRAL_MOVES
+
+    _, robot, _, _ = run_session(tmp_path, Mode.NEUTRAL, [C, D, D, C], neutral_gesture_chance=1.0)
+    assert {c[1] for c in robot.calls if c[0] == "face"} == {"neutral"}  # normal, blinking eyes
+    moves = {c[1] for c in robot.calls if c[0] == "gesture"}
+    assert moves and moves <= set(NEUTRAL_MOVES)  # small movements only
     assert ("say", "One moment.") not in robot.calls
+    _, robot, _, _ = run_session(tmp_path / "f", Mode.FRIENDLY, [C, D, D, C])
+    assert not {c[1] for c in robot.calls if c[0] == "gesture"} & set(NEUTRAL_MOVES)
 
 
 class FakeBrain:
@@ -240,7 +247,7 @@ def test_round_after_a_robot_defection_opens_on_that_defection(tmp_path, mode):
     if mode is Mode.FRIENDLY:
         assert "sorry" in opening or "awful" in opening
     else:
-        assert "defected" in opening and "0 points" in opening and "5 points" in opening
+        assert "defect" in opening and "0 points" in opening and "5 points" in opening
 
 
 def test_llm_stays_on_the_defection_topic_for_a_few_replies(tmp_path):
@@ -264,11 +271,13 @@ def test_llm_stays_on_the_defection_topic_for_a_few_replies(tmp_path):
     s = asyncio.run(main())
     rows = list(csv.DictReader(s.logger.path.open()))
     # no pre-generated LLM opening for round 3: it opens with the fixed defection line
-    assert not any("Round 3/3" in c and "NEW ROUND" in c for c in brain.contexts)
+    assert not any("ROUND: 3 of 3" in c and "NEW ROUND" in c for c in brain.contexts)
     assert rows[2]["dialogue"].startswith("Misty: Last round") or rows[2]["dialogue"].startswith(
         "Misty: Fact"
     )
-    round3 = [(c, t) for c, t in zip(brain.contexts, brain.topics, strict=True) if "Round 3/3" in c]
+    round3 = [
+        (c, t) for c, t in zip(brain.contexts, brain.topics, strict=True) if "ROUND: 3 of 3" in c
+    ]
     assert [t for _, t in round3[:3]] == [True, True, False]
     assert "TOPIC" in round3[0][0]
     assert "even though you had said you would cooperate" in round3[0][0]
@@ -309,8 +318,9 @@ def test_interactive_chat_replies_to_speech(tmp_path):
     s = asyncio.run(main())
     rows = list(csv.DictReader(s.logger.path.open()))
     assert brain.heard == ["will you cooperate?"]
-    assert "Truth: you WILL COOPERATE" in brain.contexts[0]
-    assert "facial expression right now: doubtful" in brain.contexts[0]
+    assert "This round you WILL COOPERATE" in brain.contexts[0]
+    # they spoke: the reply is about what they said, not their (doubtful) face
+    assert "do not mention their face" in brain.contexts[0]
     assert "Human: will you cooperate?" in rows[0]["dialogue"]
     assert "Misty: reply to will you cooperate?" in rows[0]["dialogue"]
     assert "ready to vote" in rows[0]["dialogue"]  # the intro explains how the chat ends
@@ -318,25 +328,36 @@ def test_interactive_chat_replies_to_speech(tmp_path):
     assert s.add_speech("too late") is False  # speech is ignored outside the chat
 
 
-def test_later_rounds_open_with_a_pregenerated_llm_line(tmp_path):
+def test_openings_are_fixed_lines_and_the_llm_never_learns_the_real_vote(tmp_path):
     from pd_hri.session import Session
 
-    cfg = fast_config(tmp_path, rounds=2, robot="misty")
+    # rounds 1-3: robot C, D (lie round: claims C), C; the person cooperates
+    cfg = fast_config(tmp_path, rounds=3, robot="misty")
     brain = FakeBrain()
+    votes = iter([C, C, C])
+    holder = {}
 
-    async def noop(_):
-        pass
+    async def broadcast(msg):
+        if msg.get("phase") == "vote":
+            asyncio.get_running_loop().call_soon(holder["s"].submit_vote, next(votes))
 
     async def main():
-        s = Session(cfg, Mode.FRIENDLY, "P", RecordingRobot(), noop, ExpressionTracker(), brain)
+        s = Session(
+            cfg, Mode.FRIENDLY, "P", RecordingRobot(), broadcast, ExpressionTracker(), brain
+        )
+        holder["s"] = s
         await s.run()
         return s
 
     s = asyncio.run(main())
     rows = list(csv.DictReader(s.logger.path.open()))
-    opening = next(c for c in brain.contexts if "A NEW ROUND IS STARTING" in c)
-    assert "Round 2/2" in opening
-    assert rows[1]["dialogue"].startswith("Misty: reply to None")  # LLM line opens round 2
+    openings = [r["dialogue"].split(" | ")[0] for r in rows]
+    assert "how much you trust me" in openings[0]  # the intro explains the steps
+    assert "last round" in openings[1].lower() and "cooperate" in openings[1]  # recap + plan
+    assert not any(o.startswith("Misty: reply to") for o in openings)  # never the LLM
+    round2 = [c for c in brain.contexts if "ROUND: 2 of 3" in c]
+    assert round2 and all("WILL COOPERATE" in c for c in round2)  # only what it claims
+    assert not any("DEFECT" in c or "SECRET" in c for c in round2)
 
 
 def test_vote_waits_until_the_robot_finished_its_sentence(tmp_path, monkeypatch):
@@ -495,3 +516,400 @@ def test_robot_finishes_its_sentence_before_the_next_one(tmp_path, monkeypatch):
         ("say", "second line"),
         ("done", "second line"),
     ]
+
+
+class FaceBrain(FakeBrain):
+    """Mentions the face whenever it is allowed to, otherwise a plain reply."""
+
+    def __init__(self):
+        super().__init__()
+        self.faces = []
+
+    async def reply(self, context, human_text, face=None, **kw):
+        from pd_hri.dialogue import Line
+
+        self.faces.append(face)
+        self.contexts.append(context)
+        self.heard.append(human_text)
+        self.topics.append(kw.get("topic", False))
+        text = "Oh, you're smiling!" if face else f"reply to {human_text}"
+        return Line(text, "neutral")
+
+
+def chat_round(tmp_path, brain, script, **cfg_kw):
+    """One friendly round; script: [(seconds, fn(session))]. Returns (session, rows, robot)."""
+    from pd_hri.session import Session
+
+    cfg = fast_config(tmp_path, rounds=1, robot="misty", **cfg_kw)
+    robot = RecordingRobot()
+    holder = {}
+
+    async def broadcast(msg):
+        if msg.get("phase") == "chat":
+            loop = asyncio.get_running_loop()
+            for t, action in script:
+                loop.call_later(t, action, holder["s"])
+
+    async def main():
+        tracker = ExpressionTracker()
+        s = Session(cfg, Mode.FRIENDLY, "P", robot, broadcast, tracker, brain)
+        holder["s"] = s
+        await asyncio.wait_for(s.run(), timeout=6)
+        return s
+
+    s = asyncio.run(main())
+    return s, list(csv.DictReader(s.logger.path.open())), robot
+
+
+def test_face_is_mentioned_at_most_once_per_round_and_only_after_silence(tmp_path):
+    brain = FaceBrain()
+
+    def look(label):
+        return lambda s: s.tracker.add(label) or [s.tracker.add(label) for _ in range(30)]
+
+    _, rows, robot = chat_round(
+        tmp_path,
+        brain,
+        [(0.02, look("happy")), (0.15, lambda s: s.add_speech("hmm")), (0.3, look("doubtful"))],
+        first_chat_min_s=0.6,
+        first_chat_max_s=0.8,
+        silence_nudge_s=0.05,
+    )
+    assert [f for f in brain.faces if f] == ["happy"]  # once, on a silence turn
+    spoken = brain.heard.index("hmm")
+    assert brain.faces[spoken] is None  # when they spoke, the reply is about what they said
+    assert rows[0]["face_mentions"] == "1"
+    # friendly mode shows it reads the face with its own expression instead
+    assert ("face", "thinking", None) in robot.calls or ("face", "happy", None) in robot.calls
+
+
+def test_no_nudges_while_the_person_is_talking(tmp_path):
+    brain = FakeBrain()
+    _, rows, _ = chat_round(
+        tmp_path,
+        brain,
+        [
+            (0.05, lambda s: s.voice(True)),
+            (0.6, lambda s: s.voice(False, sent=True)),
+            (0.65, lambda s: s.utterance_done("I think I will cooperate")),
+        ],
+        first_chat_min_s=0.1,
+        first_chat_max_s=2.0,
+        silence_nudge_s=0.1,
+    )
+    # nothing was said while they talked (0.05-0.65 s): the first reply is to their words
+    assert brain.heard[0] == "I think I will cooperate"
+    assert rows[0]["chat_end"] == "ready"
+
+
+def test_reply_is_dropped_when_the_person_starts_talking_again(tmp_path):
+    class SlowBrain(FakeBrain):
+        async def reply(self, context, human_text, face=None, **kw):
+            await asyncio.sleep(0.15)
+            return await super().reply(context, human_text, face, **kw)
+
+    brain = SlowBrain()
+    _, rows, _ = chat_round(
+        tmp_path,
+        brain,
+        [
+            (0.05, lambda s: s.add_speech("well")),
+            (0.1, lambda s: s.voice(True)),  # ...they go on while the reply is being written
+            (0.3, lambda s: s.voice(False, sent=True)),
+            (0.35, lambda s: s.utterance_done("I need to think")),
+        ],
+        first_chat_min_s=0.1,
+        first_chat_max_s=1.0,
+        silence_nudge_s=5.0,
+    )
+    assert rows[0]["held_replies"] == "1"
+    assert "Misty: reply to well I need to think" in rows[0]["dialogue"]
+    assert "Misty: reply to well |" not in rows[0]["dialogue"] + "|"  # never spoken
+
+
+def test_robot_stops_when_talked_over(tmp_path, monkeypatch):
+    monkeypatch.setattr("pd_hri.session.speech_seconds", lambda _: 0.4)
+    monkeypatch.setattr("pd_hri.session.BARGE_ONSET_S", 0.1)
+
+    class StoppableRobot(RecordingRobot):
+        async def stop_speaking(self):
+            self.calls.append(("stop",))
+
+    from pd_hri.session import Session
+
+    cfg = fast_config(tmp_path, rounds=1, first_chat_min_s=0.05, first_chat_max_s=2.0)
+    robot = StoppableRobot()
+    results = []
+
+    async def broadcast(msg):
+        if msg.get("phase") == "chat":
+            loop = asyncio.get_running_loop()
+            for t in (0.1, 0.6):  # during the intro (protected), then during a chat line
+                loop.call_later(
+                    t, lambda: results.append(asyncio.ensure_future(holder["s"].barge_in()))
+                )
+
+    holder = {}
+
+    async def main():
+        s = Session(cfg, Mode.NEUTRAL, "P", robot, broadcast, ExpressionTracker())
+        holder["s"] = s
+        await s.run()
+        return s
+
+    s = asyncio.run(main())
+    rows = list(csv.DictReader(s.logger.path.open()))
+    assert results[0].result() is False  # the intro always plays in full
+    assert results[1].result() is True and robot.calls.count(("stop",)) == 1
+    assert rows[0]["barge_ins"] == "1" and "stopped: the person talked" in rows[0]["dialogue"]
+
+
+def test_barge_in_can_be_switched_off(tmp_path):
+    from pd_hri.session import Session
+
+    async def noop(_):
+        pass
+
+    async def main():
+        cfg = fast_config(tmp_path, barge_in=False)
+        s = Session(cfg, Mode.NEUTRAL, "P", RecordingRobot(), noop, ExpressionTracker())
+        s.accepting_speech = True
+        s._speaking_until = s.clock() + 5
+        ok = await s.barge_in()
+        s.logger.close()
+        return ok
+
+    assert asyncio.run(main()) is False
+
+
+def test_llm_context_states_the_round_and_complete_history(tmp_path):
+    brain = FakeBrain()
+    from pd_hri.session import Session
+
+    cfg = fast_config(tmp_path, rounds=3, robot="misty")
+    votes = iter([D, C, C])  # round 1: robot C, person D
+    holder = {}
+
+    async def broadcast(msg):
+        if msg.get("phase") == "vote":
+            asyncio.get_running_loop().call_soon(holder["s"].submit_vote, next(votes))
+
+    async def main():
+        s = Session(cfg, Mode.NEUTRAL, "P", RecordingRobot(), broadcast, ExpressionTracker(), brain)
+        holder["s"] = s
+        await s.run()
+
+    asyncio.run(main())
+    first = next(c for c in brain.contexts if "ROUND: 1 of 3" in c)
+    assert "FIRST round" in first and "no last round or last turn" in first
+    assert "ALL PAST ROUNDS: none." in first and "SCORE SO FAR: you 0, the human 0." in first
+    third = next(c for c in brain.contexts if "ROUND: 3 of 3" in c)
+    assert "(2 played, 0 left after this one)" in third
+    assert "round 1: you cooperated, the human defected (you got 0, the human got 5)" in third
+    assert "LAST ROUND (round 2): you defected" in third
+
+
+def test_intro_does_not_use_up_the_conversation_time(tmp_path, monkeypatch):
+    monkeypatch.setattr("pd_hri.session.speech_seconds", lambda _: 0.3)  # a long intro
+    rows, _ = run_chat(
+        tmp_path,
+        say_at=[(0.35, "I'll cooperate")],  # decided right after the intro
+        first_chat_min_s=0.25,
+        first_chat_max_s=3.0,
+    )
+    assert rows[0]["chat_end"] == "ready"
+    assert float(rows[0]["opening_s"]) >= 0.3  # the intro and opening...
+    assert float(rows[0]["chat_s"]) >= 0.25  # ...then the full minimum to talk
+
+
+def test_talking_over_the_first_second_of_a_line_does_not_stop_it(tmp_path):
+    from pd_hri.session import Session
+
+    async def noop(_):
+        pass
+
+    async def main():
+        s = Session(
+            fast_config(tmp_path), Mode.NEUTRAL, "P", RecordingRobot(), noop, ExpressionTracker()
+        )
+        s.accepting_speech = True
+        s._speaking_until = s.clock() + 5
+        s._line_started_at = s.clock() - 0.3  # the line started 0.3 s ago
+        early = await s.barge_in()
+        s._line_started_at = s.clock() - 2.0  # ...and 2 s ago
+        later = await s.barge_in()
+        s.logger.close()
+        return early, later
+
+    assert asyncio.run(main()) == (False, True)
+
+
+def test_echo_overlap_spots_the_robots_own_voice():
+    from pd_hri.session import echo_overlap
+
+    # from the pilot: what the mic "heard" right after Misty spoke
+    assert (
+        echo_overlap("wanting a clear stand snap.", "Understand wanting a clear stance now.")
+        >= 0.75
+    )
+    assert (
+        echo_overlap("play fairly by cooperating.", "I'll still play fairly by cooperating again.")
+        == 1
+    )
+    # the person answering
+    assert echo_overlap("Can you give your reasons?", "Can I count on you this round?") < 0.7
+    assert echo_overlap("I feel frustrated", "How do you feel about last round?") < 0.7
+
+
+def quiet_session(tmp_path, **cfg_kw):
+    from pd_hri.session import Session
+
+    async def noop(_):
+        pass
+
+    s = Session(
+        fast_config(tmp_path, **cfg_kw),
+        Mode.NEUTRAL,
+        "P",
+        RecordingRobot(),
+        noop,
+        ExpressionTracker(),
+    )
+    s.accepting_speech = True
+    s._round_log = []
+    return s
+
+
+def test_the_robots_own_voice_is_not_taken_as_the_person(tmp_path):
+    async def main():
+        s = quiet_session(tmp_path)
+        s._recent_lines = ["I'll still play fairly by cooperating again."]
+        s._line_ends_at = s._speaking_until = s.clock()
+        s.voice(True)  # starts right as the robot finishes...
+        s.voice(False, sent=True)
+        echo = s.utterance_done("play fairly by cooperating.")  # ...and repeats its words
+        s.voice(True)
+        s.voice(False, sent=True)
+        answer = s.utterance_done("Yes, I will cooperate too")  # a real answer
+        s._line_ends_at = s._speaking_until = s.clock() - 10  # long after the robot spoke,
+        s.voice(True)
+        s.voice(False, sent=True)
+        late = s.utterance_done("play fairly by cooperating")  # repeating it is the person
+        s._recent_lines = ["Hi, I'm Misty! I'm so happy you're here."]
+        s._line_ends_at = s._speaking_until = s.clock()
+        s.voice(True)
+        s.voice(False, sent=True)
+        greeting = s.utterance_done("Hi Misty!")  # a short greeting back is the person
+        s.logger.close()
+        return echo, answer, late, greeting, s._echoes, s._round_log
+
+    echo, answer, late, greeting, echoes, log = asyncio.run(main())
+    assert (echo, answer, late, greeting) == (False, True, True, True) and echoes == 1
+    assert any("own voice" in line for line in log)
+
+
+def test_barge_in_needs_words_that_are_not_the_robots_sentence(tmp_path):
+    class StoppableRobot(RecordingRobot):
+        async def stop_speaking(self):
+            self.calls.append(("stop",))
+
+    async def main():
+        s = quiet_session(tmp_path)
+        s.robot = StoppableRobot()
+        s._speaking_until = s.clock() + 5
+        s._line_started_at = s.clock() - 3
+        s._line_text = "Fairness means we both get more points when we work well together."
+        results = [
+            await s.barge_in(""),  # motor noise: no words
+            await s.barge_in("hmm"),  # one word
+            await s.barge_in("more points when we work well"),  # its own voice
+            await s.barge_in("wait, I have a question"),  # the person
+        ]
+        s.logger.close()
+        return results, s._barge_refused, s.robot.calls
+
+    results, refused, calls = asyncio.run(main())
+    assert results == [False, False, False, True] and refused == 3
+    assert calls.count(("stop",)) == 1
+
+
+def test_reply_latency_is_logged(tmp_path):
+    _, rows, _ = chat_round(
+        tmp_path,
+        FakeBrain(),
+        [
+            (0.05, lambda s: s.voice(True)),
+            (0.1, lambda s: s.voice(False, sent=True)),
+            (0.2, lambda s: s.utterance_done("hello there Misty")),  # recognition took 0.1 s
+        ],
+        first_chat_min_s=0.05,
+        first_chat_max_s=0.6,
+        silence_nudge_s=5.0,
+    )
+    assert 0.05 <= float(rows[0]["reply_latency_avg_s"]) < 0.5
+    assert rows[0]["reply_latency_max_s"] != ""
+
+
+def test_agrees():
+    from pd_hri.session import agrees
+
+    for text in ["Yes", "Yeah, sure.", "Okay let's go", "Sure", "I'm ready", "Why not"]:
+        assert agrees(text), text
+    for text in [
+        "No",
+        "Yes but wait",
+        "Not yet",
+        "Why should I?",
+        "I'm not sure",
+        "Okay, first tell me",
+    ]:
+        assert not agrees(text), text
+
+
+def offers_in(dialogue: str) -> int:
+    from pd_hri.dialogue import OFFER_VOTE
+
+    return sum(line.text in dialogue for pool in OFFER_VOTE.values() for line in pool)
+
+
+def test_break_the_silence_asks_first_then_offers_the_vote(tmp_path):
+    rows, brain = run_chat(
+        tmp_path, first_chat_min_s=0.25, first_chat_max_s=3.0, silence_nudge_s=0.1
+    )
+    assert brain.heard[:2] == [None, None]  # before the minimum: questions about the situation
+    assert offers_in(rows[0]["dialogue"]) == 1  # after it: "Shall we vote?"...
+    assert rows[0]["chat_end"] == "silence"  # ...and no answer: to the vote
+    assert float(rows[0]["chat_s"]) < 1.0
+
+
+def test_yes_to_the_vote_offer_goes_to_the_vote(tmp_path):
+    rows, _ = run_chat(
+        tmp_path,
+        say_at=[(0.3, "Yeah, sure")],
+        first_chat_min_s=0.05,
+        first_chat_max_s=3.0,
+        silence_nudge_s=0.15,
+    )
+    assert offers_in(rows[0]["dialogue"]) == 1
+    assert rows[0]["chat_end"] == "vote_offer" and float(rows[0]["chat_s"]) < 1.0
+
+
+def test_another_answer_to_the_vote_offer_keeps_talking(tmp_path):
+    rows, brain = run_chat(
+        tmp_path,
+        say_at=[(0.3, "Why should I trust you?")],
+        first_chat_min_s=0.05,
+        first_chat_max_s=0.8,
+        silence_nudge_s=0.15,
+    )
+    assert "Why should I trust you?" in brain.heard  # Misty answers it
+    assert rows[0]["chat_end"] != "vote_offer"
+
+
+def test_scripted_silence_question_without_llm(tmp_path):
+    from pd_hri.dialogue import SILENCE_QUESTION
+
+    _, _, _, rows = run_session(
+        tmp_path, Mode.NEUTRAL, [C], first_chat_min_s=0.3, first_chat_max_s=1.0, silence_nudge_s=0.1
+    )
+    assert any(q.text in rows[0]["dialogue"] for q in SILENCE_QUESTION[Mode.NEUTRAL])

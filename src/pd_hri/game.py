@@ -3,8 +3,10 @@
 Strategy (same in both modes): a fixed opening pattern (default C, D, C, C), then copycat:
 the robot plays whatever the human played the round before.
 
-Lies (same in both modes): in a few configured rounds (default 3 per game) the robot tells the
-person it will do the OPPOSITE of what it really does.
+Lies (same in both modes): in the configured lie rounds (default 2, 5, 7) the robot lies only
+when it is going to DEFECT: it says it will cooperate. When it is going to cooperate it says so
+truthfully. Round 2 always has a lie (the opening defects there); rounds 5 and 7 only if the
+copycat strategy defects, so a game has 1 to 3 lies depending on the person's votes.
 
 Modes differ only in how the robot talks:
   friendly  expressive, reads and reflects the person's face, pushes hard for cooperation
@@ -37,9 +39,10 @@ def robot_vote(round_no: int, human_history: list[str], opening=(C, D, C, C)) ->
 
 
 def robot_claim(actual: str, round_no: int, lie_rounds) -> str:
-    """What the robot SAYS it will do: the opposite of the truth in lie rounds."""
-    if round_no in lie_rounds:
-        return D if actual == C else C
+    """What the robot SAYS it will do. In lie rounds, if it is going to defect, it claims it
+    will cooperate; otherwise (and in every other round) it tells the truth."""
+    if round_no in lie_rounds and actual == D:
+        return C
     return actual
 
 

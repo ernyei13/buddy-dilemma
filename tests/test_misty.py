@@ -12,14 +12,17 @@ def test_professional_static_eyes_turn_blinking_off():
 
     async def run():
         await misty.handle({"cmd": "face", "mood": "static"})
+        await misty.settle()
         await misty.handle({"cmd": "face", "mood": "static"})
+        await misty.settle()
         await misty.handle({"cmd": "face", "mood": "happy"})
+        await misty.settle()
 
     asyncio.run(run())
     blinks = [body for _, path, body in calls if path == "/api/blink"]
     displays = [body["FileName"] for _, path, body in calls if path == "/api/images/display"]
     assert blinks == [{"Blink": False}, {"Blink": True}]  # off once, back on for friendly faces
-    assert displays == [STATIC_EYES, STATIC_EYES, EYES["happy"]]
+    assert displays == [STATIC_EYES, EYES["happy"]]  # the same image again is not re-sent
     assert static_eyes_image()[:2] == b"\xff\xd8"  # a JPEG
 
 
@@ -41,8 +44,10 @@ def test_say_face_led_map_to_misty_api():
     async def run():
         await misty.handle({"cmd": "say", "text": "Hello there"})
         await misty.handle({"cmd": "face", "mood": "happy"})
+        await misty.settle()
         await misty.handle({"cmd": "led", "color": "#00BFFF"})
         await misty.handle({"cmd": "face", "mood": "unknown-mood"})
+        await misty.settle()
 
     asyncio.run(run())
     by_path = {}
@@ -119,6 +124,7 @@ def test_red_tint_uses_red_eye_images_and_red_led():
 
     async def run():
         await misty.handle({"cmd": "face", "mood": "happy", "tint": "red"})
+        await misty.settle()
 
     asyncio.run(run())
     display = next(b for _, p, b in calls if p == "/api/images/display")
@@ -138,3 +144,46 @@ def test_redden_turns_colour_red():
     purple.save(buf, "JPEG")
     r, g, b = Image.open(io.BytesIO(redden(buf.getvalue()))).getpixel((1, 1))
     assert r > 150 and g < 80 and b < 80
+
+
+def test_stop_command_stops_misty_speaking():
+    misty, calls = misty_with_log()
+    asyncio.run(misty.handle({"cmd": "stop"}))
+    assert ("POST", "/api/tts/stop", {}) in calls
+
+
+def test_neutral_small_moves_are_calm_and_slow():
+    from pd_hri.robot.misty import GESTURES, HEAD_VELOCITY
+
+    for name in ("nod_small", "tilt_small", "glance", "explain"):
+        heads = [v for kind, v, _ in GESTURES[name] if kind == "head"]
+        assert heads and all(v.get("Velocity", HEAD_VELOCITY) < HEAD_VELOCITY for v in heads)
+        assert all(abs(v.get("Roll", 0)) <= 12 and abs(v.get("Yaw", 0)) <= 12 for v in heads)
+    misty, calls = misty_with_log()
+    asyncio.run(misty._head({"Roll": 10, "Velocity": 45}))
+    assert calls[-1][2]["Velocity"] == 45 and calls[-1][2]["Roll"] == 10
+
+
+def test_face_changes_do_not_hold_up_speech_and_only_changes_are_sent():
+    misty, calls = misty_with_log()
+
+    async def run():
+        await misty.handle({"cmd": "face", "mood": "thinking"})
+        await misty.handle({"cmd": "face", "mood": "happy"})  # right after: merged
+        await misty.handle({"cmd": "say", "text": "Hi"})  # goes out before the faces finish
+        first_say = next(i for i, c in enumerate(calls) if c[1] == "/api/tts/speak")
+        await misty.settle()
+        n = len(calls)
+        await misty.handle({"cmd": "face", "mood": "happy"})  # nothing changed
+        await misty.settle()
+        return first_say, n, calls[n:]
+
+    first_say, n, after = asyncio.run(run())
+    assert first_say == 0  # speech first, not after the face requests
+    displays = [c for c in misty_calls_paths(calls) if c == "/api/images/display"]
+    assert len(displays) == 1  # "thinking" was skipped: only the latest face is shown
+    assert after == []  # the same face again sends nothing
+
+
+def misty_calls_paths(calls):
+    return [path for _, path, _ in calls]

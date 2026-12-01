@@ -25,7 +25,9 @@
       <label>Later chats min (s) <input id="set-chat-min" type="number" min="5" max="600"></label>
       <label>Later chats max (s) <input id="set-chat-max" type="number" min="5" max="600"></label>
       <label>Vote (s) <input id="set-vote" type="number" min="3" max="120"></label>
-      <label>Lie rounds <input id="set-lies" placeholder="2,5,7"></label>
+      <label>Lie rounds (only when defecting) <input id="set-lies" placeholder="2,5,7"></label>
+      <label>End of turn pause (s) <input id="set-turn" type="number" min="0.5" max="5" step="0.1"></label>
+      <label class="check"><input id="set-barge" type="checkbox"> Stop <span class="robot-name">Misty</span> when talked over</label>
     </fieldset>
     <ul id="checks" class="checks">
       <li id="chk-robot">Robot: …</li>
@@ -46,6 +48,17 @@
 
   <!-- Game screen -->
   <section id="game" class="hidden">
+    <!-- Shown while the robot speaks. Top-left: the laptop stands to the robot's right, so the
+         bubble's tail points at the robot. -->
+    <div id="bubble" class="bubble" aria-hidden="true">
+      <svg viewBox="0 0 170 115" width="170" height="115">
+        <path class="bubble-body" d="M6 6 L50 30 H142 Q162 30 162 50 V87 Q162 107 142 107 H50 Q30 107 30 87 V52 Z"/>
+        <circle class="dot" cx="70" cy="69" r="9"/>
+        <circle class="dot" cx="96" cy="69" r="9"/>
+        <circle class="dot" cx="122" cy="69" r="9"/>
+      </svg>
+    </div>
+
     <header>
       <div id="round">Round 1 / 5</div>
       <div class="scores">

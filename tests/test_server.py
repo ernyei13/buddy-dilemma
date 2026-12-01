@@ -32,6 +32,7 @@ def test_robot_adapter_connection_updates_status(tmp_path):
             robot.send_json({"type": "hello", "name": "test"})
             assert screen.receive_json()["robots_connected"] == 1
             robot.send_json({"type": "speech_done"})
+            assert screen.receive_json()["speech_done_seen"] == 1  # start screen: signal works
             assert screen.receive_json() == {"type": "robot_speech_done"}
 
 

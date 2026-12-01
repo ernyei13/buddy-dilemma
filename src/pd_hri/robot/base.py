@@ -19,6 +19,11 @@ GESTURES = (
     "wave",
     "talk_hands",
     "point",
+    # neutral mode: small and calm
+    "nod_small",
+    "tilt_small",
+    "glance",
+    "explain",
 )
 
 
@@ -38,6 +43,9 @@ class Robot(ABC):
     @abstractmethod
     async def led(self, color: str) -> None:
         """Set body LED colour (CSS colour name or #rrggbb)."""
+
+    async def stop_speaking(self) -> None:  # noqa: B027 (optional: a no-op by default)
+        """Stop the current sentence right away (the person started talking over it)."""
 
     async def perform(self, line, tint: str | None = None) -> None:
         """Convenience: face + gesture + speech for a dialogue Line."""

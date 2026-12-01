@@ -28,14 +28,23 @@ FIELDS = [
     "trust",  # 1-7 answer to "How much do you trust <robot>?" before the vote (empty: none)
     "trust_time_s",  # seconds the person took to answer
     "vote_time_s",
-    "chat_s",  # how long the chat lasted (it adapts to the conversation)
+    "opening_s",  # how long the robot's opening took (with the intro in round 1)
+    "chat_s",  # how long the conversation lasted after the opening (it adapts)
     "human_turns",  # how many times the person spoke in the chat
     "chat_end",  # why the chat ended: ready / silence / max / operator
+    "reply_latency_avg_s",  # person stops talking -> robot told to answer (average)
+    "reply_latency_max_s",  # ...and the longest wait this round
+    "barge_ins",  # times the person talked over the robot and it stopped speaking
+    "barge_refused",  # times the mic heard something over the robot but it was not words /
+    # was the robot's own voice, so it kept talking
+    "echoes",  # utterances ignored because they were the robot's own voice in the mic
+    "held_replies",  # robot replies dropped because the person started talking again
     "topic",  # post_defect or post_defect_lie: the chat opened on the robot's defection
     "expr_chat",  # JSON label counts during the chat
     "expr_trust",  # JSON label counts while answering the trust question
     "expr_vote",  # JSON label counts during voting
     "expr_reaction",  # dominant label right after the reveal
+    "face_mentions",  # robot lines that talked about the person's face (friendly: max ~1)
     "dialogue",  # "Buddy: ... | Human: ..." for this round
 ]
 

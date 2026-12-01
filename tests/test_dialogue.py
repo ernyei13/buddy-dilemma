@@ -1,4 +1,5 @@
 import random
+import re
 
 import pytest
 
@@ -63,3 +64,37 @@ def test_neutral_mode_is_flat_and_ignores_expression():
     a = Dialogue(Mode.NEUTRAL, random.Random(1)).reaction("betrayed", "happy")
     b = Dialogue(Mode.NEUTRAL, random.Random(1)).reaction("betrayed", "doubtful")
     assert a == b and a.face == "neutral" and a.gesture is None
+
+
+@pytest.mark.parametrize("mode", list(Mode))
+def test_round_opening_is_recap_plan_question(mode):
+    dlg = Dialogue(mode, random.Random(0))
+    first = dlg.opening(None, C)
+    assert "last round" not in first.text.lower() and first.text.endswith("?")
+    later = dlg.opening("mutual", C, 3, 3)
+    assert "last round" in later.text.lower() and "cooperate" in later.text
+    assert later.text.endswith("?")
+    assert "3 points" in Dialogue(mode, random.Random(1)).opening("mutual", C, 3, 3).text or (
+        mode is Mode.FRIENDLY
+    )
+    defect_plan = dlg.opening("betrayed", D, 5, 0)
+    assert "defect" in defect_plan.text.split("?")[0].lower()
+
+
+def test_plan_goes_before_the_closing_question():
+    dlg = Dialogue(Mode.FRIENDLY, random.Random(0))
+    for _ in range(3):
+        line = dlg.with_plan(dlg.post_defect(True, C, 0, 5), C)
+        *body, question = re.split(r"(?<=[.!?]) ", line.text)
+        assert question.endswith("?") and "cooperate" in body[-1]  # plan, then the question
+
+
+@pytest.mark.parametrize("mode", list(Mode))
+def test_intro_explains_the_points(mode):
+    for seed in range(3):
+        text = Dialogue(mode, random.Random(seed)).intro().text
+        assert "3 points" in text and "1 point" in text and "5 points" in text
+        assert "trust" in text and "ready to vote" in text
+    custom = {("C", "C"): (4, 4), ("C", "D"): (0, 6), ("D", "C"): (6, 0), ("D", "D"): (2, 2)}
+    text = Dialogue(mode, random.Random(0), payoff=custom).intro().text
+    assert "4 points" in text and "2 points" in text and "6 points" in text  # from the settings

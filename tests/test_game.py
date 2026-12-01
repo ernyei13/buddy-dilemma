@@ -27,8 +27,10 @@ def test_copycat_skips_missing_votes():
 def test_claims_lie_only_in_lie_rounds():
     lies = (2, 5, 7)
     assert robot_claim(D, 2, lies) == C  # defects, says cooperate
-    assert robot_claim(C, 5, lies) == D  # cooperates, says defect
+    assert robot_claim(D, 5, lies) == C  # defects, says cooperate
+    assert robot_claim(C, 5, lies) == C  # cooperates: tells the truth, even in a lie round
     assert robot_claim(C, 3, lies) == C  # truthful
+    assert robot_claim(D, 3, lies) == D  # not a lie round: honest about defecting
 
 
 def test_default_game_has_three_lies_in_eight_rounds():

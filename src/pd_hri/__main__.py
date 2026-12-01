@@ -30,7 +30,8 @@ def main() -> None:
         "--camera",
         choices=["laptop", "robot"],
         default=None,
-        help="camera for facial expressions (default: robot for Misty, else laptop)",
+        help="camera for facial expressions (default: Misty's camera with --robot misty, "
+        "else the laptop webcam)",
     )
     p.add_argument("--rounds", type=int, default=Config.rounds)
     p.add_argument("--vote", type=float, default=Config.vote_s, help="vote seconds")

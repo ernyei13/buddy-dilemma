@@ -68,7 +68,12 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     transcriber = Transcriber(cfg.stt_model)
     state["misty_ok"] = False
 
+    state["speech_done_seen"] = 0  # "finished speaking" reports from the robot (diagnostics)
+
     async def robot_speech_done() -> None:
+        state["speech_done_seen"] += 1
+        if state["speech_done_seen"] == 1:
+            await hub.to_screens(status())  # the start screen shows the signal works
         if state["session"]:
             state["session"].speech_done()  # lets the robot finish its sentence before the vote
         await hub.to_screens({"type": "robot_speech_done"})  # unmute the mic now
@@ -164,12 +169,16 @@ def create_app(cfg: Config | None = None) -> FastAPI:
                 "chat_min_s": cfg.chat_min_s,
                 "chat_max_s": cfg.chat_max_s,
                 "vote_s": cfg.vote_s,
+                "end_of_turn_s": cfg.end_of_turn_s,
+                "robot_camera_interval_s": cfg.robot_camera_interval_s,
+                "barge_in": cfg.barge_in,
                 "lie_rounds": ",".join(str(r) for r in cfg.lie_rounds),
             },
             "camera": cfg.camera,
             "llm": state["llm"],
             "llm_model": cfg.llm_model,
             "stt": "ready" if transcriber.ready else ("error" if transcriber.error else "loading"),
+            "speech_done_seen": state["speech_done_seen"],
             "sheet": sheet.state,
             "sheet_error": sheet.error,
             "sheet_sent": sheet.sent,
@@ -194,6 +203,8 @@ def create_app(cfg: Config | None = None) -> FastAPI:
             chat_min_s=num("chat_min_s", cfg.chat_min_s, 5, 600),
             chat_max_s=num("chat_max_s", cfg.chat_max_s, 5, 600),
             vote_s=num("vote_s", cfg.vote_s, 3, 120),
+            end_of_turn_s=num("end_of_turn_s", cfg.end_of_turn_s, 0.5, 5),
+            barge_in=bool(settings.get("barge_in", cfg.barge_in)),
             lie_rounds=parse_rounds(lies, rounds) if lies is not None else cfg.lie_rounds,
         )
 
@@ -244,8 +255,18 @@ def create_app(cfg: Config | None = None) -> FastAPI:
             return
         if audio:
             text = await transcriber.transcribe(base64.b64decode(audio))
-        if text.strip() and session.add_speech(text):
+            # also when empty: they are no longer "being heard"; False for the robot's own voice
+            accepted = session.utterance_done(text)
+        else:
+            accepted = session.add_speech(text)
+        if accepted:
             await hub.to_screens({"type": "transcript", "who": "human", "text": text.strip()})
+
+    async def check_barge_in(session: Session, audio: str) -> None:
+        """Someone seems to talk over the robot: stop it only if that sound is words that are
+        not the robot's own sentence (the mic hears the robot's voice and motors too)."""
+        heard = await transcriber.transcribe(base64.b64decode(audio)) if audio else ""
+        await session.barge_in(heard)
 
     # Versioned path for the screen files: a new URL on every start, so browsers never run a
     # stale cached app.js after an update.
@@ -310,6 +331,11 @@ def create_app(cfg: Config | None = None) -> FastAPI:
                                 str(setup.get("participant", "")),
                                 setup.get("settings"),
                             )
+                elif kind == "voice" and state["session"]:
+                    # the person started / stopped talking (before speech recognition)
+                    state["session"].voice(bool(msg.get("active")), bool(msg.get("sent")))
+                elif kind == "barge_in" and state["session"]:
+                    spawn(check_barge_in(state["session"], msg.get("pcm16", "")))
                 elif kind == "audio":
                     spawn(handle_speech(audio=msg.get("pcm16", "")))
                 elif kind == "text":

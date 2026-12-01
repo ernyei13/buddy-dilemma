@@ -17,6 +17,9 @@ class Config:
     misty_ip: str = ""  # Misty II address, e.g. 192.168.1.50 (only for robot="misty")
     # Camera for facial expressions: "laptop" (webcam) or "robot" (Misty's camera).
     camera: str = "laptop"
+    # Misty's camera: one photo per this many seconds. Each photo keeps Misty busy, which
+    # delays her commands (faster polling made her answers seconds slower).
+    robot_camera_interval_s: float = 1.0
 
     @property
     def robot_name(self) -> str:
@@ -31,7 +34,6 @@ class Config:
     first_chat_max_s: float = 120.0
     chat_min_s: float = 15.0  # every later round
     chat_max_s: float = 60.0
-    silent_nudges_to_end: int = 2  # unanswered nudges in a row that end the chat (after min)
     vote_s: float = 10.0
     # Before each vote the person rates "How much do you trust <robot>?" (1-7); the vote buttons
     # unlock after that. Not timed into the vote; after this long without an answer, move on.
@@ -40,7 +42,8 @@ class Config:
 
     # Robot strategy: this opening pattern, then copycat (plays the human's previous vote).
     opening: tuple[str, ...] = ("C", "D", "C", "C")
-    # Rounds in which the robot lies about its vote (says the opposite of what it does).
+    # Rounds in which the robot lies IF it is going to defect (it claims it will cooperate).
+    # Round 2 always defects, so it always lies there; rounds 5 and 7 depend on the person.
     lie_rounds: tuple[int, ...] = (2, 5, 7)
     # Friendly mode only: red eyes and a sad face at the reveal when the robot cooperated but
     # the person defected.
@@ -57,12 +60,22 @@ class Config:
     sheet_token: str = ""
 
     use_llm: bool = True
-    llm_model: str = "qwen2.5:3b"  # small + fast; better: qwen2.5:7b
+    # gemma3:4b: ~2 s per reply on an M1 Pro and much better answers than qwen2.5:3b (~1.5 s)
+    llm_model: str = "gemma3:4b"
     ollama_url: str = "http://localhost:11434"
     stt_model: str = "base.en"  # faster-whisper size: tiny.en, base.en, small.en, ...
-    silence_nudge_s: float = 6.0  # robot speaks up after this much silence
+    # "Break the silence": after this long without a word the robot asks a question. Before the
+    # minimum chat time: what they think of the situation. After it: "Shall we vote?" (a yes,
+    # or no answer at all, goes to the vote).
+    silence_nudge_s: float = 10.0
+    # The person's turn ends after this much quiet (shorter: the robot cuts in on pauses).
+    end_of_turn_s: float = 1.2
+    # Stop the robot's sentence when the person talks over it (sustained speech clearly louder
+    # than the robot's own voice in the mic; see web/voice.js).
+    barge_in: bool = True
     min_turn_s: float = 3.0  # no new robot turn this close to the end of the chat
     hand_gesture_chance: float = 0.85  # friendly mode: chance of a hand gesture on a plain line
+    neutral_gesture_chance: float = 0.6  # neutral mode: chance of a small, calm movement
 
     # Payoff: (human_points, robot_points) indexed by (human_vote, robot_vote).
     payoff: dict[tuple[str, str], tuple[int, int]] = field(

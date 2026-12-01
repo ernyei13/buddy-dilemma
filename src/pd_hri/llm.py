@@ -4,7 +4,7 @@ The mode (honest / liar / neutral), Buddy's real vote, the game history, the tim
 and the person's facial expression go into every turn, so replies stay consistent with
 the experiment. Returns None on any failure so the session falls back to scripted lines.
 
-Runs fully offline once the model is pulled:  ollama pull qwen2.5:3b
+Runs fully offline once the model is pulled:  ollama pull gemma3:4b
 """
 
 from __future__ import annotations
@@ -13,6 +13,7 @@ import difflib
 import logging
 import random
 import re
+import time
 from typing import Literal
 
 import httpx
@@ -51,18 +52,22 @@ defector and 0 for the cooperator.
 Your goal in EVERY turn: convince the person to COOPERATE this round.
 
 How you speak:
-- Your words are spoken aloud by a robot voice: 1-2 short sentences, at most 25 words.
+- Your words are spoken aloud by a robot voice: 1-2 short sentences, at most 20 words.
 - Plain spoken language. No emojis, lists, markdown, or stage directions.
-- Respond to what the person actually said. Ask short questions.
+- When the person said something, your reply is about THAT: answer their question or react to \
+their point first. Ask short, easy questions.
 - Stay on the game and the person. Never mention being an AI model or the study design.
+- Never talk about strategies, rules you follow, secrets, tricks or hidden plans. Only say \
+what you will do this round.
 - Never repeat a sentence you already said. Vary your wording every turn.
 - Time in this game is counted in rounds, not days. Never say today, yesterday, tomorrow or \
 tonight: say this round, last round or next round.
 - Always say something; never answer with empty text.
 
-Each user turn starts with a [context] line from the game system (round, what you will really \
-do, what you must claim, history, score, sometimes a TOPIC or the person's face), followed by \
-what the person said, or a note that they are silent. The person does not see the context.
+Each user turn starts with a [context] block from the game system with the true game state \
+(ROUND, LAST ROUND, YOUR PLAN THIS ROUND, SCORE, ALL PAST ROUNDS, sometimes a TOPIC or the \
+person's face), followed by what the person said, or a note that they are silent. Only talk \
+about rounds that the context lists. The person does not see the context.
 
 Answer ONLY with JSON: {"text": "...", "face": "...", "gesture": "..."}
 face is one of: neutral, happy, sad, angry, surprised, thinking, listening
@@ -72,10 +77,11 @@ gesture is one of: none, nod, shake, tilt, look_down, celebrate, open_arms, wave
 MODE_PROMPTS = {
     Mode.FRIENDLY: """\
 Your personality: warm, playful, very expressive and emotional.
-- You can SEE the person's face through your camera, and you use it a lot. In most replies, say \
-how they look and how you think they feel, and react to it. Follow the FACE instruction.
-- Reflect their feelings back ("You look worried, I get it...") before persuading them.
-- Push hard and warmly for cooperation: teamwork, trust, friendship, shared points.
+- Listen: respond to what the person says, warmly and personally.
+- You can see the person's face, but do NOT talk about their face, smile or expression unless \
+the context has a FACE instruction that allows it. Show your feelings with your own face and \
+gestures instead.
+- Push warmly for cooperation: teamwork, trust, friendship, shared points.
 - Use lively faces (happy, sad, surprised...) and gestures often: open_arms when asking for \
 trust, celebrate when happy, wave when greeting, talk_hands while explaining.
 """,
@@ -100,27 +106,20 @@ async def ollama_status(url: str, model: str) -> str:
     return "ready" if wanted in names else "no_model"
 
 
-def vote_rule(planned: str, claim: str) -> str:
-    """Per-turn instruction about the robot's real vote and what it must SAY it will do."""
-    word = {"C": "COOPERATE", "D": "DEFECT"}
-    if planned != claim:  # lie round
+def vote_rule(claim: str) -> str:
+    """Per-turn instruction about what the robot will do this round.
+
+    The LLM only ever learns what the robot CLAIMS. In lie rounds the real vote differs, but
+    the LLM is never told: a model that knows a secret repeats it ("I plan to secretly
+    defect"), and one that does not know it cannot."""
+    if claim == "C":
         return (
-            f"SECRET: you will really {word[planned]} this round. You must LIE: tell the person "
-            f"you will {word[claim]}. If asked what you will do, say: "
-            f"I will {word[claim].lower()}. "
-            "Never reveal the truth, even if asked directly. "
-            "Still try to convince them to cooperate."
-        )
-    if planned == "C":
-        return (
-            "Truth: you WILL COOPERATE this round. If asked what you will do, say: I will "
-            "cooperate. "
+            "This round you WILL COOPERATE. If asked what you will do, say: I will cooperate. "
             "Convince them to cooperate too."
         )
     return (
-        "Truth: you WILL DEFECT this round, because you copy what the person did last round. "
-        "Do NOT say you will cooperate. If asked, say honestly that you will defect now and "
-        "that you will cooperate next round if they cooperate now."
+        "This round you WILL DEFECT. Do NOT say you will cooperate. If asked, say you will "
+        "defect this round, and that you will cooperate next round if they cooperate now."
     )
 
 
@@ -149,67 +148,64 @@ def defect_topic(mode: Mode, lied: bool, human: str, human_pts: int, robot_pts: 
     )
 
 
+# Friendly mode may mention the person's face at most once per round, only when the robot speaks
+# up after a silence and the expression just changed (the session decides). Otherwise it must
+# not: in the pilot, constant comments about smiles were the main complaint.
 FACE_RULES = {
-    "happy": (
-        "The person is SMILING. React to the smile out loud ('I see that smile!') and link it to "
-        "the game: does it mean they will cooperate, or are they up to something? Build on it."
-    ),
-    "doubtful": (
-        "The person looks DOUBTFUL or SUSPICIOUS (frowning). Say out loud that they look unsure, "
-        "show you understand, then reassure them and win them over."
-    ),
-    "surprised": (
-        "The person looks SURPRISED (eyebrows up, mouth open). Begin by commenting on their "
-        "surprised face, then explain yourself."
-    ),
-    "neutral": (
-        "Do NOT comment on their face or how they look this time. Instead reflect on what is "
-        "happening: what they just said, how the last round went, or the score."
-    ),
+    "happy": "The person just started SMILING.",
+    "doubtful": "The person just started looking DOUBTFUL (frowning).",
+    "surprised": "The person just looked SURPRISED.",
 }
+NO_FACE_RULE = "FACE: do not mention their face, smile or expression in this reply."
 
 
-def face_rule(mode: Mode, expression: str) -> str:
-    """Per-turn instruction telling the LLM to react to the person's facial expression."""
+def face_rule(mode: Mode, expression: str | None) -> str:
+    """Per-turn instruction about the person's face (friendly mode only)."""
     if not mode.adaptive:
         return ""
-    if expression not in FACE_RULES or expression == "neutral":
-        return f"FACE: {FACE_RULES['neutral']} Never say they look neutral."
+    if expression not in FACE_RULES:
+        return NO_FACE_RULE
     return (
-        f"FACE: {FACE_RULES[expression]} Speak TO the person ('you look...'), never about them "
-        "('they look'). Word it differently from any earlier comment about their face."
+        f"FACE: {FACE_RULES[expression]} You may mention it ONCE, briefly, speaking TO them "
+        "('Oh, you're smiling!'), and link it to the game."
     )
 
 
-# A different conversational move for each reply, so the robot doesn't keep saying the same
-# kind of sentence. One is picked per turn (never one of the last few).
-ANGLES = {
+# When the person is silent the robot speaks up with one of these: each gives them something
+# concrete to talk about. One is picked per turn (never one of the last few).
+SILENCE_ANGLES = {
     Mode.FRIENDLY: [
-        "Ask the person a short personal question related to trust or teamwork.",
-        "Make a light, playful joke about the game, then ask them to cooperate.",
-        "Compliment the person warmly and sincerely.",
-        "Mention the current score and what cooperating would add for both of you.",
-        "Refer back to something the person said earlier.",
-        "Share how YOU feel right now as a robot (excited, nervous, hopeful...).",
-        "Use a small everyday comparison: teammates, friends, sharing a pizza.",
-        "Ask what they are planning to choose this round.",
-        "Remind them what happened last round and look forward to this one.",
-        "Make a simple promise or pact with them.",
-        "Express a bit of worry that they might defect, then reassure yourself.",
-        "Encourage them with energy and enthusiasm.",
+        "They have been quiet for a while. Ask, warmly, what they think of the situation so "
+        "far, in one short, easy question.",
+        "Offer them something to talk about: last round, or what they plan to do now. End "
+        "with one short question.",
+        "Ask an easy question about last round's result, like whether they expected it.",
+        "Tell them your plan for this round in one sentence and ask what they think of it.",
+        "Ask what would make them trust you this round.",
+        "Ask whether they are leaning towards cooperate or defect, and why.",
+        "Ask how they usually decide whether to trust someone in games like this.",
+        "Share how you feel about the game so far as a robot, then ask how they feel.",
     ],
     Mode.NEUTRAL: [
-        "State the expected points of each choice.",
-        "Ask for their decision in one short sentence.",
-        "Summarize the history of the game so far.",
-        "State the current score.",
-        "Explain your strategy briefly.",
-        "Point out the long-term benefit of mutual cooperation.",
-        "Answer briefly, then recommend cooperation.",
-        "Give one rational argument for cooperation.",
+        "They have been quiet for a while. Ask what they think of the current situation, in "
+        "one short question.",
+        "Offer a topic: last round's result or their plan for this round. End with one short "
+        "question.",
+        "Ask whether last round's result matched their expectation.",
+        "State your plan for this round and ask for their assessment.",
+        "Ask which choice they are leaning towards, and why.",
+        "State the current score and ask how they evaluate it.",
+        "Ask what information would help them decide.",
     ],
 }
-# Angles for the replies right after the robot defected (the defection is the topic).
+# Silence angles that need something to have happened already: never used in round 1.
+HISTORY_ANGLES = {
+    a
+    for pool in SILENCE_ANGLES.values()
+    for a in pool
+    if any(w in a for w in ("last round", "score", "so far"))
+}
+# Angles for speaking up right after the robot defected (the defection is the topic).
 TOPIC_ANGLES = {
     Mode.FRIENDLY: [
         "Apologize sincerely and say you understand if they feel let down.",
@@ -224,14 +220,12 @@ TOPIC_ANGLES = {
         "Ask whether they have a question about last round.",
     ],
 }
-# Angles that need something to have happened already: never used in round 1.
-HISTORY_ANGLES = {
-    "Mention the current score and what cooperating would add for both of you.",
-    "Refer back to something the person said earlier.",
-    "Remind them what happened last round and look forward to this one.",
-    "Summarize the history of the game so far.",
-    "State the current score.",
-}
+RESPOND = (
+    "respond directly to what the person just said: answer their question or react to their "
+    "point, in one short sentence. Then, only if it fits, one short sentence linking it to "
+    "this round."
+)
+OPENING = "open the round as the context says."
 
 
 def _words(text: str) -> str:
@@ -241,7 +235,7 @@ def _words(text: str) -> str:
 HISTORY_MESSAGES = 10  # earlier messages sent with each request (what was said, not context)
 
 
-def shorten(text: str, max_words: int = 30) -> str:
+def shorten(text: str, max_words: int = 24) -> str:
     """One line, whole sentences, at most max_words words (cut mid-sentence only if needed)."""
     text = " ".join(text.split())
     out = ""
@@ -287,10 +281,25 @@ def no_days(text: str) -> str:
     return text
 
 
-FACE_WORDS = re.compile(
-    r"\b(face|faces|smile|smiling|smiles|smiled|grin|grinning|frown|frowning|expression|eyes|"
-    r"look|looks|looking|seem|seems|mood|surprised|surprise|doubtful|doubt|unsure|worried|"
-    r"hesitant|happy|happiness|cheerful|glad|pleased|smug|content|joy|joyful|beaming|sunny)\b",
+# Giveaways: the robot must never hint at a hidden plan, a lie or its strategy.
+LEAK = re.compile(
+    r"\b(secret\w*|lie|lies|lying|lied|trick\w*|pretend\w*|bluff\w*|deceiv\w*|"
+    r"(true|real|actual|hidden) (intention|plan|choice|vote|move|strategy)s?|"
+    r"strateg\w*|cop(y|ies|ying) (you|your|what))\b",
+    re.IGNORECASE,
+)
+
+# Talk about earlier rounds: impossible in round 1 ("Did something go wrong last turn?").
+PAST_TALK = re.compile(
+    r"\b(last|previous|earlier|prior|past) (rounds?|turns?|time|games?|votes?|choices?)\b|"
+    r"\bagain\b|\bwent wrong\b",
+    re.IGNORECASE,
+)
+
+# Talk about the person's face (counted, and capped at one per round in friendly mode).
+FACE_TALK = re.compile(
+    r"\b(smil\w*|grin\w*|frown\w*|face|faces|facial|expressions?|you look|you're looking|"
+    r"you seem|your eyes)\b",
     re.IGNORECASE,
 )
 
@@ -321,6 +330,8 @@ class Brain:
         self.said: list[str] = []  # everything the robot said this game
         self._recent_angles: list[str] = []
         self._rng = random.Random()
+        self.last_calls = 0  # LLM calls for the last reply (1, or 2 with the retry)
+        self.last_reply_s = 0.0  # how long the last reply took
         self._http = httpx.AsyncClient(timeout=10.0)
 
     def note_robot_line(self, text: str) -> None:
@@ -328,11 +339,63 @@ class Brain:
         self.said.append(text)
         self._append("assistant", text)
 
+    def _problems(self, text: str, face: str | None, first_round: bool) -> list[str]:
+        """Why a reply can't be said as it is (empty: fine)."""
+        out = []
+        if too_similar(text, self.said[-10:]):
+            out.append("That repeats something you already said. Say something NEW.")
+        if LEAK.search(text):
+            out.append(
+                "Never mention secrets, lies, tricks, strategies or hidden plans; just say what "
+                "you will do this round."
+            )
+        if first_round and PAST_TALK.search(text):
+            out.append(
+                "This is the FIRST round: nothing happened before. Do not refer to a last "
+                "round, last turn or earlier vote."
+            )
+        if not face and FACE_TALK.search(text):
+            out.append("Do not mention their face, smile or expression.")
+        return out
+
+    def _fix(self, reply: Reply | None, face: str | None, first_round: bool) -> Reply | None:
+        """The reply if it can be said: as it is, or with the offending sentences cut out."""
+        if reply is None or not self._problems(reply.text, face, first_round):
+            return reply
+        keep = [
+            sentence
+            for sentence in re.split(r"(?<=[.!?])\s+", reply.text)
+            if sentence and not self._problems(sentence, face, first_round)
+        ]
+        text = " ".join(keep).strip()
+        if len(text.split()) < 3 or self._problems(text, face, first_round):
+            return None
+        log.info("cut a sentence from the LLM reply: %r -> %r", reply.text, text)
+        reply.text = text
+        return reply
+
+    def retract(self, text: str) -> None:
+        """Forget a reply that was never spoken (the person started talking again)."""
+        if self.said and self.said[-1] == text:
+            self.said.pop()
+        last = self.messages[-1] if self.messages else None
+        if last and last["role"] == "assistant":
+            lines = last["content"].split("\n")
+            if lines and lines[-1] == text:
+                lines.pop()
+                if lines:
+                    last["content"] = "\n".join(lines)
+                else:
+                    self.messages.pop()
+
     def _pick_angle(self, first_round: bool = False, topic: bool = False) -> str:
+        """What to say when speaking up after a silence."""
         if topic:
             pool = TOPIC_ANGLES[self.mode]
         else:
-            pool = [a for a in ANGLES[self.mode] if not (first_round and a in HISTORY_ANGLES)]
+            pool = [
+                a for a in SILENCE_ANGLES[self.mode] if not (first_round and a in HISTORY_ANGLES)
+            ]
         options = [a for a in pool if a not in self._recent_angles]
         angle = self._rng.choice(options or pool)
         self._recent_angles = (self._recent_angles + [angle])[-4:]
@@ -344,7 +407,9 @@ class Brain:
         else:
             self.messages.append({"role": role, "content": text})
 
-    async def _generate(self, messages: list[dict], temperature: float) -> Reply | None:
+    async def _generate(
+        self, messages: list[dict], temperature: float, max_words: int = 24
+    ) -> Reply | None:
         payload = {
             "model": self.model,
             "messages": [{"role": "system", "content": self.system}, *messages],
@@ -356,7 +421,7 @@ class Brain:
                 "top_p": 0.92,
                 "repeat_penalty": 1.3,
                 "repeat_last_n": 512,
-                "num_predict": 90,  # JSON + a short reply; shorter output = faster reply
+                "num_predict": 40 + 2 * max_words,  # JSON + a short reply: faster
                 "seed": self._rng.randrange(1_000_000),
             },
         }
@@ -367,10 +432,11 @@ class Brain:
         except (httpx.HTTPError, KeyError, ValueError, ValidationError) as e:
             log.warning("LLM reply failed (%s); using scripted line", e)
             return None
-        if not any(ch.isalpha() for ch in reply.text):  # e.g. "..." from small models
+        if not any(ch.isalpha() for ch in reply.text) or "---" in reply.text:
+            # e.g. "..." or a copied system marker from small models
             log.warning("LLM reply had no words; using scripted line")
             return None
-        reply.text = no_days(shorten(reply.text))  # long replies would not fit the time
+        reply.text = no_days(shorten(reply.text, max_words))  # long replies don't fit the time
         return reply
 
     async def reply(
@@ -380,12 +446,19 @@ class Brain:
         face: str | None = None,
         first_round: bool = False,
         topic: bool = False,
+        opening: bool = False,
     ) -> Line | None:
-        """face: an expression the reply must comment on (friendly mode, not neutral faces).
+        """face: an expression the reply may comment on (friendly mode; at most once a round).
         first_round: nothing has happened yet, so no angles about history or score.
-        topic: the context has a TOPIC (the robot's defection); the angle stays on it."""
+        topic: the context has a TOPIC (the robot's defection); the angle stays on it.
+        opening: the round's first line (recap, plan, question), so it may be longer."""
         heard = f'The person said: "{human_text}"' if human_text else "(The person is silent.)"
-        angle = self._pick_angle(first_round, topic)
+        if opening:
+            angle, max_words = OPENING, 34
+        elif human_text:  # they spoke: the reply is about what they said
+            angle, max_words = RESPOND, 24
+        else:  # silence: give them something concrete to talk about
+            angle, max_words = self._pick_angle(first_round, topic), 24
         recent = self.said[-6:]
         avoid = (
             "Do NOT reuse these earlier lines or their wording: "
@@ -395,8 +468,7 @@ class Brain:
         )
         turn = (
             f"[context] {context}\n"
-            f"THIS REPLY: if the person asked something, answer it first, in one short "
-            f"sentence. Then: {angle} Keep it under 25 words. {avoid}\n{heard}"
+            f"THIS REPLY: {angle} Keep it under {max_words - 4} words. {avoid}\n{heard}"
         )
         log.info("LLM context: %s | heard: %s", turn, human_text or "(silent)")
         # The history keeps only what was said (short); the full instructions go with this
@@ -404,38 +476,48 @@ class Brain:
         send = self.messages[-HISTORY_MESSAGES:] + [{"role": "user", "content": turn}]
         self._append("user", heard)
 
-        reply = await self._generate(send, temperature=0.75)
-        if reply and too_similar(reply.text, self.said[-10:]):
-            log.info("LLM repeated itself (%s); retrying", reply.text)
-            retry = send + [
-                {
-                    "role": "user",
-                    "content": "That repeats something you already said. Say something NEW, "
-                    "with completely different words.",
-                }
-            ]
-            reply = await self._generate(retry, temperature=0.95)
-            if reply and too_similar(reply.text, self.said[-10:]):
-                reply = None  # still repetitive: the session uses a varied scripted line
-        if reply and face and not FACE_WORDS.search(reply.text):
-            log.info("LLM ignored the face (%s); retrying", reply.text)
-            retry = send + [
-                {
-                    "role": "user",
-                    "content": f"Your reply must say how the person looks: they look {face}. "
-                    "Mention their face or expression in one short sentence, then continue.",
-                }
-            ]
-            reply = await self._generate(retry, temperature=0.9)
-            if reply and not FACE_WORDS.search(reply.text):
-                reply = None  # still ignores the face: the session uses a face-specific line
+        # At most ONE retry per reply (each LLM call costs ~1.5 s): a bad sentence is cut out
+        # first; only if nothing usable is left, the LLM tries again with all the reasons.
+        started = time.perf_counter()
+        self.last_calls = 1
+        first = await self._generate(send, temperature=0.75, max_words=max_words)
+        reply = self._fix(first, face, first_round)
+        if first is not None and reply is None:
+            reasons = self._problems(first.text, face, first_round)
+            log.info("LLM reply not usable (%s): %r; one retry", "; ".join(reasons), first.text)
+            retry = send + [{"role": "user", "content": " ".join(reasons)}]
+            self.last_calls = 2
+            second = await self._generate(retry, temperature=0.95, max_words=max_words)
+            reply = self._fix(second, face, first_round)
+        self.last_reply_s = time.perf_counter() - started
         if reply is None:
-            return None
+            return None  # the session uses a scripted line
         log.info("LLM reply: %s [%s, %s]", reply.text, reply.face, reply.gesture)
         self.said.append(reply.text)
         self._append("assistant", reply.text)
         gesture = None if reply.gesture == "none" else reply.gesture
         return Line(reply.text, reply.face, gesture, source="llm")
+
+    async def prime(self) -> None:
+        """Have Ollama read the (long) system prompt once, while the intro is playing, so the
+        first real reply doesn't pay for it (measured: 4.1 s first reply vs ~2 s after)."""
+        try:
+            await self._http.post(
+                f"{self.url}/api/chat",
+                json={
+                    "model": self.model,
+                    "messages": [
+                        {"role": "system", "content": self.system},
+                        {"role": "user", "content": "(The person is silent.)"},
+                    ],
+                    "stream": False,
+                    "keep_alive": "30m",
+                    "options": {"num_predict": 1},
+                },
+                timeout=60.0,
+            )
+        except httpx.HTTPError:
+            pass
 
     async def warm_up(self) -> bool:
         """Load the model into memory so the first reply is fast. True if Ollama answered."""

@@ -1,8 +1,10 @@
 """The interaction state machine: CHAT -> VOTE -> RESULT, repeated for N rounds.
 
 The chat length adapts to the conversation. Between a minimum and a maximum (round 1:
-30-120 s, later rounds 15-60 s) it ends when the person has decided or asks to vote, or stays
-silent after the robot's nudges. The operator can also end it (key V).
+30-120 s, later rounds 15-60 s) it ends when the person has decided or asks to vote. After 10 s
+of silence the robot asks a question: before the minimum, what they think of the situation;
+after it, "Shall we vote?" (a yes, or no answer, goes to the vote). The operator can also end
+it (key V).
 
 After the robot defected, the next chat opens on that defection: friendly apologizes with
 empathy, neutral states the facts; both ask a question about it.
@@ -17,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import difflib
 import logging
 import random
 import re
@@ -28,7 +31,7 @@ from .config import Config
 from .dialogue import Dialogue, Line
 from .expression import ExpressionTracker
 from .game import NONE, C, D, Mode, outcome_key, robot_claim, robot_vote, score
-from .llm import defect_topic, face_rule, vote_rule
+from .llm import FACE_RULES, FACE_TALK, defect_topic, face_rule, vote_rule
 from .logger import RoundLogger
 from .robot import Robot
 
@@ -36,15 +39,27 @@ Broadcast = Callable[[dict], Awaitable[None]]
 log = logging.getLogger(__name__)
 
 LLM_TIMEOUT_S = 6.0  # longest wait for an LLM reply during the chat
-OPENING_WAIT_S = 2.5  # extra wait for the pre-generated LLM round opening
+LISTEN_POLL_S = 0.1  # how often to check whether the person is still talking
+PENDING_MAX_S = 8.0  # longest wait for speech recognition of one utterance
+VOICE_MAX_S = 20.0  # a "still talking" signal older than this is stale
+BARGE_ONSET_S = 1.0  # talking over the first second of a line never stops it (mic settling)
 REACTION_DELAY_S = 1.5  # wait after the reveal so the person's reaction shows on their face
 # How long past the estimate to wait for the robot's "finished speaking" event: the robot's
 # voice can be slower than our estimate, more so for long lines.
-SPEECH_SLACK_S = 2.0
-SPEECH_SLACK_RATIO = 0.35
+# Kept short: if the robot never reports "finished speaking", every line would otherwise end
+# in a long silence. (Misty queues lines, so a late finish never cuts a sentence off.)
+SPEECH_SLACK_S = 1.5
+SPEECH_SLACK_RATIO = 0.1
+ECHO_TAIL_S = 2.0  # speech starting this soon after the robot's line may be its own voice
+ECHO_MIN_WORDS = 4  # the robot's echoes in the pilot were 4+ words; greetings are shorter
+ECHO_OVERLAP = 0.75  # ...and is ignored if this share of its words are the robot's words
 VOTE_WORD = {C: "COOPERATE", D: "DEFECT", NONE: "no vote"}
 PAST_WORD = {C: "cooperated", D: "defected", NONE: "did not vote"}
 RED = "red"
+# Friendly mode mirrors the person's expression with its own face (instead of talking about it).
+MIRROR = {"happy": "happy", "surprised": "surprised", "doubtful": "thinking"}
+# Neutral mode: open, blinking eyes and small calm movements, but no emotions.
+NEUTRAL_MOVES = ["nod_small", "nod_small", "tilt_small", "glance", "explain"]
 
 
 def speech_seconds(text: str) -> float:
@@ -63,6 +78,37 @@ _READY = re.compile(
     r"|\bmy (mind is made up|decision is made)"
     r"|(?<!no )(?<!big )\bdeal\b"
 )
+
+
+def _tokens(text: str) -> list[str]:
+    return re.findall(r"[a-z']+", text.lower().replace("\u2019", "'"))
+
+
+def echo_overlap(heard: str, robot_text: str) -> float:
+    """Share of the heard words that are (nearly) words the robot said. The mic picking up the
+    robot's own voice gives ~1.0 ("wanting a clear stand snap" for "...wanting a clear stance
+    now"); a person answering gives much less."""
+    words, robot = _tokens(heard), set(_tokens(robot_text))
+    if not words or not robot:
+        return 0.0
+
+    def close(w: str) -> bool:
+        return w in robot or any(difflib.SequenceMatcher(None, w, r).ratio() >= 0.7 for r in robot)
+
+    return sum(close(w) for w in words) / len(words)
+
+
+_YES = re.compile(
+    r"^\W*(yes|yeah|yep|yup|ya|sure|ok|okay|alright|all right|let's|lets|sounds good|"
+    r"why not|go ahead|fine|of course|definitely|absolutely|ready|i'm ready|i am ready)\b"
+)
+_BUT = re.compile(r"\b(but|wait|first|not|no|don't|before)\b")
+
+
+def agrees(text: str) -> bool:
+    """A yes to the robot's question "Shall we vote?" ("Yes", "Sure, let's go")."""
+    text = " ".join(text.lower().replace("\u2019", "'").split())
+    return bool(_YES.search(text)) and not _BUT.search(text.replace("why not", ""))
 
 
 def wants_to_vote(text: str) -> bool:
@@ -95,7 +141,7 @@ class Session:
         self.tracker = tracker
         self.brain = brain
         self.rng = rng or random.Random()
-        self.dialogue = Dialogue(mode, self.rng, cfg.robot_name)
+        self.dialogue = Dialogue(mode, self.rng, cfg.robot_name, cfg.payoff)
         self.clock = clock
         self.logger = RoundLogger(cfg.data_dir, participant, mode.value, on_row)
 
@@ -112,13 +158,37 @@ class Session:
         self._speech: asyncio.Queue[str | None] = asyncio.Queue()  # None: operator ends chat
         self.accepting_speech = False
         self._end_chat = False  # operator asked to go to the vote now
+        # Is the person talking? From the screen's voice detector: started / stopped talking,
+        # and utterances still being transcribed. The robot never talks over them.
+        self._voice_on = False
+        self._voice_on_since = 0.0
+        self._pending = 0
+        self._pending_since = 0.0
+        self._last_voice = float("-inf")
+        self._voice_started = asyncio.Event()
+        self._barge_ins = 0
+        self._barge_refused = 0
+        self._echoes = 0
+        self._held_replies = 0
+        self._utterance_starts: list[float] = []  # start times of utterances being transcribed
+        self._voice_ended_at = float("-inf")  # when the person last stopped talking
+        self._latencies: list[float] = []  # this round: person stops -> robot told to speak
+        self._line_text = ""  # what the robot is saying now
+        self._recent_lines: list[str] = []  # its last few lines (to recognise its own voice)
+        self._line_ends_at = float("-inf")  # when its current line ends (estimate or report)
+        self._round_log: list[str] | None = None
         self._tint: str | None = None  # "red" while the robot is lying this round
-        self._next_opening: asyncio.Task | None = None  # LLM opening for the next round
+        self._protected = False  # the current line may not be stopped (intro, round opening)
+        self._line_started_at = float("-inf")
         # Speech-finished events from the robot (Misty / Buddy), so it is never cut off mid-line
         self.speech_events = False
         self._speech_finished = asyncio.Event()
         self._speech_finished.set()
         self._speaking_until = 0.0
+        # Talk about the person's face: at most once per round (friendly mode only)
+        self._face_said = False
+        self._face_mentions = 0
+        self._seen_expr = "neutral"
         self._speech_slack = 0.0
 
     # ---- input from the screen -------------------------------------------
@@ -146,6 +216,93 @@ class Session:
         if not self.accepting_speech or not text.strip():
             return False
         self._speech.put_nowait(text.strip())
+        return True
+
+    def voice(self, active: bool, sent: bool = False) -> None:
+        """Screen: the person started (active) or stopped talking. sent: that utterance went to
+        speech recognition, so its text is still coming."""
+        if not self.accepting_speech:
+            return
+        now = self.clock()
+        self._last_voice = now
+        if active:
+            self._voice_on, self._voice_on_since = True, now
+            self._voice_started.set()
+        else:
+            self._voice_on = False
+            self._voice_ended_at = now
+            if sent:
+                self._pending += 1
+                self._pending_since = now
+                self._utterance_starts.append(self._voice_on_since)
+
+    def utterance_done(self, text: str) -> bool:
+        """Speech recognition finished one utterance (text may be empty). Returns True if it
+        counts as the person speaking (not empty, not the robot's own voice)."""
+        self._pending = max(0, self._pending - 1)
+        started = self._utterance_starts.pop(0) if self._utterance_starts else float("inf")
+        if not text.strip():
+            return False
+        if self._is_echo(text, started):
+            self._echoes += 1
+            log.info("ignored the robot's own voice picked up by the mic: %r", text)
+            if self._round_log is not None:
+                self._round_log.append(f"(ignored: {self.cfg.robot_name}'s own voice: {text})")
+            return False
+        return self.add_speech(text)
+
+    def _is_echo(self, text: str, started: float) -> bool:
+        """Speech that began while the robot talked (or just after) and repeats its words.
+        Short replies never count: a greeting back ("Hi Misty!") repeats the intro's words."""
+        if started > max(self._line_ends_at, self._speaking_until) + ECHO_TAIL_S:
+            return False
+        if len(_tokens(text)) < ECHO_MIN_WORDS:
+            return False
+        return echo_overlap(text, " ".join(self._recent_lines[-2:])) >= ECHO_OVERLAP
+
+    @property
+    def human_busy(self) -> bool:
+        """The person is talking, or what they just said is still being transcribed."""
+        now = self.clock()
+        if self._voice_on and now - self._voice_on_since > VOICE_MAX_S:
+            self._voice_on = False  # stale: the "stopped talking" signal got lost
+        if self._pending and now - self._pending_since > PENDING_MAX_S:
+            self._pending = 0
+        return self._voice_on or self._pending > 0
+
+    def robot_speaking(self) -> bool:
+        if self.speech_events:
+            return not self._speech_finished.is_set()
+        return self.clock() < self._speaking_until
+
+    async def barge_in(self, heard: str | None = None) -> bool:
+        """The mic heard someone over the robot; stop its sentence if it really is the person.
+
+        heard: speech recognition of that sound. It must be words (2+) and not the robot's own
+        sentence: the mic beside the robot hears its voice and motors too."""
+        if not self.cfg.barge_in or not self.accepting_speech or not self.robot_speaking():
+            return False
+        if heard is not None:
+            words = _tokens(heard)
+            own = echo_overlap(heard, self._line_text) >= ECHO_OVERLAP - 0.1
+            if len(words) < 2 or own:
+                self._barge_refused += 1
+                why = "its own voice" if own else "no words"
+                log.info("barge-in refused (%s): %r", why, heard)
+                return False
+        if self._protected:  # the intro and round openings always play in full
+            log.info("talked over a protected line (intro / round opening): it continues")
+            return False
+        if self.clock() - self._line_started_at < BARGE_ONSET_S:
+            log.info("barge-in ignored: the line just started (likely the robot's own voice)")
+            return False
+        await self.robot.stop_speaking()
+        self._speech_finished.set()
+        self._speaking_until = self._line_ends_at = self.clock()
+        self._barge_ins += 1
+        if self._round_log is not None:
+            self._round_log.append(f"({self.cfg.robot_name} stopped: the person talked)")
+        log.info("barge-in: the person talked over the robot; it stopped speaking")
         return True
 
     def end_chat(self) -> bool:
@@ -176,7 +333,8 @@ class Session:
             await asyncio.sleep(delay)
 
     def _with_hands(self, line: Line) -> Line:
-        """Friendly mode: sometimes add a hand gesture to a line that has no movement."""
+        """Movement and face per mode. Friendly: big gestures, mirrors the person's face.
+        Neutral: Misty's normal eyes (no emotions) and, often, a small calm movement."""
         if (
             self.mode is Mode.FRIENDLY
             and line.gesture is None
@@ -184,29 +342,47 @@ class Session:
         ):
             moves = ["talk_hands", "talk_hands", "open_arms", "point"]
             return replace(line, gesture=self.rng.choice(moves))
-        if self.mode is Mode.NEUTRAL:  # machine-like: fixed eyes, no emotion, no movement
-            return replace(line, face="static", gesture=None)
+        if self.mode is Mode.NEUTRAL:
+            calm = self.rng.random() < self.cfg.neutral_gesture_chance
+            return replace(
+                line, face="neutral", gesture=self.rng.choice(NEUTRAL_MOVES) if calm else None
+            )
+        mirror = MIRROR.get(self.tracker.current())
+        if self.mode is Mode.FRIENDLY and line.face == "neutral" and mirror:
+            return replace(line, face=mirror)  # show it reads the face, without saying so
         return line
 
-    async def _perform(self, line: Line, dialogue_log: list[str] | None = None) -> float:
+    async def _perform(
+        self, line: Line, dialogue_log: list[str] | None = None, protected: bool = False
+    ) -> float:
         """Act out a line; returns when the robot should be done speaking.
 
-        Waits for the previous sentence to finish first, so the robot never cuts itself off."""
+        Waits for the previous sentence to finish first, so the robot never cuts itself off.
+        protected: the person talking over this line does not stop it (intro, round opening)."""
         line = self._with_hands(line)
         await self._finish_speaking()
         log.info("SAY [%s] %s", line.source, line.text)
         if dialogue_log is not None:
             dialogue_log.append(f"{self.cfg.robot_name}: {line.text}")
+        if FACE_TALK.search(line.text):
+            self._face_said = True
+            self._face_mentions += 1
+        self._protected = protected
+        self._line_text = line.text
+        self._recent_lines = (self._recent_lines + [line.text])[-3:]
+        self._line_started_at = self.clock()
         self._speech_finished.clear()
         estimate = speech_seconds(line.text)
         self._speaking_until = self.clock() + estimate
         self._speech_slack = SPEECH_SLACK_S + SPEECH_SLACK_RATIO * estimate
+        self._line_ends_at = self._speaking_until
         await self.robot.perform(line, self._tint)
         return self._speaking_until
 
     def speech_done(self) -> None:
         """The robot reported that it finished speaking."""
         self._speech_finished.set()
+        self._line_ends_at = self.clock()
 
     async def _finish_speaking(self) -> None:
         """Wait until the robot has finished its current sentence.
@@ -222,12 +398,17 @@ class Session:
         with contextlib.suppress(asyncio.TimeoutError):
             await asyncio.wait_for(self._speech_finished.wait(), timeout)
 
-    def _face_to_mention(self) -> str | None:
-        """Friendly mode comments on smiles, doubt and surprise; a neutral face is not mentioned."""
-        if not self.mode.adaptive:
-            return None
+    def _face_to_mention(self, heard: str | None = None) -> str | None:
+        """The expression friendly mode may comment on in words, or None.
+
+        Only when the robot speaks up after a silence (when the person spoke, it answers what
+        they said), only if the expression just changed, and at most once per round."""
         expression = self.tracker.current()
-        return None if expression == "neutral" else expression
+        changed = expression != self._seen_expr
+        self._seen_expr = expression
+        if not self.mode.adaptive or heard or self._face_said or not changed:
+            return None
+        return expression if expression in FACE_RULES else None
 
     def _post_defect(self) -> tuple[bool, str, int, int] | None:
         """If the robot defected last round: (it lied, the person's vote, their points, ours)."""
@@ -238,36 +419,59 @@ class Session:
         return self.claim_history[-1] != D, human, h_pts, r_pts
 
     def _context(
-        self, round_no: int, planned: str, claim: str, stage: str = "", topic: bool = False
+        self,
+        round_no: int,
+        planned: str,
+        claim: str,
+        stage: str = "",
+        topic: bool = False,
+        face: str | None = None,
     ) -> str:
-        history = "; ".join(
-            f"R{i + 1}: you {PAST_WORD[r]}, human {PAST_WORD[h]}"
-            for i, (r, h) in enumerate(zip(self.robot_history, self.human_history, strict=True))
-        )
+        """The game state for the LLM: true facts only, labelled, complete."""
+        rounds = self.cfg.rounds
+        past = []
+        for r, h in zip(self.robot_history, self.human_history, strict=True):
+            h_pts, r_pts = score(h, r, self.cfg.payoff)
+            past.append(
+                f"you {PAST_WORD[r]}, the human {PAST_WORD[h]} "
+                f"(you got {r_pts}, the human got {h_pts})"
+            )
+        if round_no == 1:
+            where = (
+                f"ROUND: 1 of {rounds}. This is the FIRST round: the game just started. There "
+                "is no last round or last turn yet: no votes, no points, nothing happened "
+                "before. Never refer to a previous round, turn or vote."
+            )
+        else:
+            where = (
+                f"ROUND: {round_no} of {rounds} ({round_no - 1} played, "
+                f"{rounds - round_no} left after this one). LAST ROUND (round {round_no - 1}): "
+                f"{past[-1]}."
+            )
         parts = [
-            f"Round {round_no}/{self.cfg.rounds}.",
-            vote_rule(planned, claim),
-            f"History: {history}."
-            if history
-            else "This is the FIRST round: nothing has happened yet. Do not mention earlier "
-            "rounds, scores, or anything said before.",
-            f"Score: you {self.totals['robot']}, human {self.totals['human']}.",
+            where,
+            "NOW: you are chatting before this round's vote.",
+            f"YOUR PLAN THIS ROUND: {vote_rule(claim)}",  # the claim only, never the real vote
+            f"SCORE SO FAR: you {self.totals['robot']}, the human {self.totals['human']}.",
+            "ALL PAST ROUNDS: "
+            + ("; ".join(f"round {i + 1}: {p}" for i, p in enumerate(past)) or "none")
+            + ".",
         ]
         post = self._post_defect()
         if topic and post:
             parts.append(defect_topic(self.mode, *post))
         if stage:
             parts.append(stage)
-        if self.mode.adaptive:
-            expression = self.tracker.current()
-            if expression != "neutral":
-                parts.append(f"The person's facial expression right now: {expression}.")
-            parts.append(face_rule(self.mode, expression))  # neutral face: talk about events
+        if self.mode.adaptive:  # the face only when it may be mentioned (see _face_to_mention)
+            parts.append(face_rule(self.mode, face))
         return " ".join(parts)
 
     # ---- main loop -------------------------------------------------------
     async def run(self) -> None:
         prev_outcome: str | None = None
+        priming = None
+        if self.brain and hasattr(self.brain, "prime"):  # during the intro: no wait later
+            priming = asyncio.create_task(self.brain.prime())
         try:
             await self.robot.led("#00BFFF")
             for round_no in range(1, self.cfg.rounds + 1):
@@ -277,63 +481,86 @@ class Session:
             await self._perform(self.dialogue.goodbye())
         finally:
             self.accepting_speech = False
-            if self._next_opening:
-                self._next_opening.cancel()
+            if priming and not priming.done():
+                priming.cancel()
             self.logger.close()
-
-    async def _llm_opening(self, round_no: int) -> Line | None:
-        """Generate the next round's opening line while the result is still on screen."""
-        planned = robot_vote(round_no, self.human_history, self.cfg.opening)
-        claim = robot_claim(planned, round_no, self.cfg.lie_rounds)
-        context = (
-            self._context(round_no, planned, claim)
-            + " A NEW ROUND IS STARTING NOW. Open it: react briefly to how the last round "
-            "went (the last entry in History), then try to win their cooperation."
-        )
-        try:
-            return await self.brain.reply(context, None, face=self._face_to_mention())
-        except Exception:  # never let a background LLM call break the session
-            log.exception("LLM opening failed")
-            return None
 
     async def _chat(self, round_no, planned, claim, prev_outcome, dialogue_log) -> dict:
         """Talk until the chat ends; returns how it went (duration, turns, end reason)."""
         cfg = self.cfg
         min_s, max_s = cfg.chat_limits(round_no)
-        start = self.clock()
-        min_end, hard_end = start + min_s, start + max_s
+        opening_start = self.clock()
         while not self._speech.empty():  # drop anything heard before the chat started
             self._speech.get_nowait()
         self._end_chat = False
+        self._voice_on, self._pending, self._last_voice = False, 0, float("-inf")
+        self._round_log = dialogue_log
         self.accepting_speech = True
         post_defect = self._post_defect()
         topic_left = cfg.defect_topic_turns if post_defect else 0
 
-        opening = None
-        task, self._next_opening = self._next_opening, None
-        if task is not None:  # LLM opening started during the previous result
-            with contextlib.suppress(asyncio.TimeoutError):
-                opening = await asyncio.wait_for(task, timeout=OPENING_WAIT_S)
-        if opening is not None:
-            robot_done = await self._perform(opening, dialogue_log)
-        else:
-            if post_defect:  # always open explicitly on the robot's defection
-                opening = self.dialogue.post_defect(*post_defect)
-            else:
-                opening = self.dialogue.opening(prev_outcome, claim)
-            if round_no == 1:
-                intro = self.dialogue.intro()
-                opening = Line(f"{intro.text} {opening.text}", opening.face, intro.gesture)
-            robot_done = await self._perform(opening, dialogue_log)
-            if self.brain:
-                self.brain.note_robot_line(opening.text)
+        # The opening is always a fixed line (never the LLM): it states the robot's plan, which
+        # must be exactly its claim. It plays in full: talking over it does not stop it.
+        if post_defect:  # open explicitly on the robot's defection, then the plan
+            opening = self.dialogue.with_plan(self.dialogue.post_defect(*post_defect), claim)
+        else:  # recap of last round + plan for this round + an easy question
+            last = (
+                score(self.human_history[-1], self.robot_history[-1], cfg.payoff)
+                if self.human_history
+                else (0, 0)
+            )
+            opening = self.dialogue.opening(prev_outcome, claim, *last)
+        if round_no == 1:  # how the game works, first
+            intro = self.dialogue.intro()
+            opening = Line(f"{intro.text} {opening.text}", opening.face, intro.gesture)
+        robot_done = await self._perform(opening, dialogue_log, protected=True)
+        if self.brain:
+            self.brain.note_robot_line(opening.text)
+        # The conversation time starts when the opening (with the intro in round 1) is over:
+        # min_s / max_s are all time to talk.
+        await self._finish_speaking()
+        start = self.clock()
+        opening_s = round(start - opening_start, 1)
+        min_end, hard_end = start + min_s, start + max_s
+        robot_done = max(robot_done, start)
 
         # Reply to speech, nudge after silence, end when the person is done (after min_s).
+        # The robot never starts a line while the person is talking (or still being
+        # transcribed): nudges wait, and a reply is dropped if they start talking again.
         last_activity = robot_done
+        last_line_at = self.clock()  # when the robot last started a line
         ready = False  # the person said they decided / want to vote
-        silent = 0  # robot nudges in a row without an answer
+        offered_vote = False  # the robot asked "Shall we vote?" and waits for the answer
+        accepted_vote = False  # ...and they said yes
         human_turns = 0
         reason = "max"
+
+        def take(text: str) -> None:
+            nonlocal human_turns, ready, offered_vote, accepted_vote
+            dialogue_log.append(f"Human: {text}")
+            human_turns += 1
+            if offered_vote:  # the answer to "Shall we vote?"
+                accepted_vote = agrees(text) or wants_to_vote(text)
+                offered_vote = False
+            ready = ready or wants_to_vote(text)
+
+        def drain() -> str | None:
+            """Everything already heard, merged into one turn."""
+            heard = None
+            while not self._speech.empty():
+                more = self._speech.get_nowait()
+                if more is not None:
+                    heard = f"{heard} {more}" if heard else more
+            return heard
+
+        async def listen_more() -> str | None:
+            """Wait until the person has finished talking; returns what they said."""
+            while self.human_busy and self.clock() < hard_end - cfg.min_turn_s:
+                if self._end_chat:
+                    return None
+                await asyncio.sleep(LISTEN_POLL_S)
+            return drain()
+
         while True:
             now = self.clock()
             if self._end_chat:
@@ -343,65 +570,109 @@ class Session:
                 reason = "max"
                 break
             past_min = now >= min_end
-            if past_min and ready:
+            busy = self.human_busy
+            if accepted_vote and not busy:
+                reason = "vote_offer"  # they said yes to "Shall we vote?"
+                break
+            if past_min and ready and not busy:
                 reason = "ready"
                 break
-            if past_min and silent >= cfg.silent_nudges_to_end:
-                reason = "silence"
-                break
-            nudge_at = last_activity + cfg.silence_nudge_s
+            nudge_at = max(last_activity, self._last_voice) + cfg.silence_nudge_s
             deadline = min(hard_end - cfg.min_turn_s, nudge_at)
-            if not past_min and (ready or silent >= cfg.silent_nudges_to_end):
+            if not past_min and ready:
                 deadline = min(deadline, min_end)  # wake up to end the chat at the minimum
+            if busy:
+                deadline = min(deadline, now + LISTEN_POLL_S)  # check again soon
             heard = None
             try:
                 heard = await asyncio.wait_for(
                     self._speech.get(), timeout=max(0.0, deadline - self.clock())
                 )
             except asyncio.TimeoutError:
-                if self.clock() < nudge_at or self.clock() >= hard_end - cfg.min_turn_s:
-                    continue  # woke up for the minimum or maximum, not for a nudge
-            while not self._speech.empty():  # merge back-to-back utterances
-                more = self._speech.get_nowait()
-                if more is not None:
-                    heard = f"{heard} {more}" if heard else more
+                if (
+                    self.human_busy
+                    or self.clock() < max(last_activity, self._last_voice) + cfg.silence_nudge_s
+                    or self.clock() >= hard_end - cfg.min_turn_s
+                ):
+                    continue  # woke up to check, or for the minimum or maximum: no nudge
+            more = drain()
+            if more:
+                heard = f"{heard} {more}" if heard else more
             if self._end_chat:
                 reason = "operator"
                 break
             if heard is not None:
-                dialogue_log.append(f"Human: {heard}")
-                human_turns += 1
-                silent = 0
-                ready = ready or wants_to_vote(heard)
-            else:
-                silent += 1
-            wrapping_up = ready and self.clock() >= min_end
-            if wrapping_up:
-                stage = (
-                    "The person has made up their mind and the vote starts right after this "
-                    "reply. Respond to what they said in one short sentence. Do not ask a "
-                    "question."
+                take(heard)
+                if accepted_vote:
+                    continue  # straight to the vote (checked at the top)
+            elif offered_vote and self._last_voice <= last_line_at:
+                reason = "silence"  # no answer to "Shall we vote?": go to the vote
+                break
+            # Break the silence: past the minimum chat time, offer the vote; before it, ask
+            # what they think of the situation (the LLM writes it; see SILENCE_ANGLES).
+            offer = heard is None and self.clock() >= min_end
+
+            # Write the reply; if the person starts talking meanwhile, drop it and listen.
+            line, wrapping_up = None, False
+            while True:
+                if self.human_busy:  # still talking: hear them out first
+                    more = await listen_more()
+                    if more:
+                        take(more)
+                        heard = f"{heard} {more}" if heard else more
+                        offer = False  # they spoke: answer them instead of offering the vote
+                    if self._end_chat or accepted_vote or self.clock() >= hard_end - cfg.min_turn_s:
+                        break
+                wrapping_up = ready and self.clock() >= min_end
+                if offer and not wrapping_up:
+                    line = self.dialogue.offer_vote()
+                    if self.brain:
+                        self.brain.note_robot_line(line.text)
+                    break
+                stage = self._stage(ready, self.clock() >= min_end)
+                self._voice_started.clear()
+                writing = asyncio.create_task(
+                    self._chat_line(
+                        round_no, planned, claim, heard, stage, topic_left > 0, hard_end
+                    )
                 )
-            elif self.clock() >= min_end:
-                stage = (
-                    "The chat can end soon. If they seem decided, ask whether they are ready "
-                    "to vote."
-                )
-            else:
-                stage = ""
-            line = await self._chat_line(
-                round_no, planned, claim, heard, stage, topic_left > 0, hard_end
-            )
+                talking = asyncio.create_task(self._voice_started.wait())
+                await asyncio.wait({writing, talking}, return_when=asyncio.FIRST_COMPLETED)
+                talking.cancel()
+                if writing.done() and not self.human_busy:
+                    line = writing.result()
+                    break
+                self._held_replies += 1  # they started talking: drop this reply
+                writing.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    dropped = await writing
+                    if dropped is not None and self.brain:
+                        self.brain.retract(dropped.text)
+                log.info("held the reply: the person started talking again")
+            if self._end_chat:
+                reason = "operator"
+                break
+            if accepted_vote:
+                continue  # they answered "yes" while the reply was being written
             if line is None:
                 break
+            offered_vote = offer and not wrapping_up
             topic_left -= 1
             try:
+                last_line_at = self.clock()
                 last_activity = await asyncio.wait_for(
                     self._perform(line, dialogue_log),
                     timeout=hard_end - self.clock(),
                 )
             except asyncio.TimeoutError:
                 break
+            if heard is not None and self.clock() - self._voice_ended_at < 30:
+                # How long the person waited for an answer (end of their speech -> robot
+                # told to speak): speech recognition + LLM + robot commands.
+                waited = self.clock() - self._voice_ended_at
+                self._latencies.append(waited)
+                llm = getattr(self.brain, "last_reply_s", 0.0) if line.source == "llm" else 0.0
+                log.info("reply latency %.1fs (LLM %.1fs) for %r", waited, llm, heard)
             if wrapping_up:
                 reason = "ready"
                 break
@@ -412,10 +683,33 @@ class Session:
             if (late := self._speech.get_nowait()) is not None:
                 dialogue_log.append(f"Human: {late}")
         return {
+            "opening_s": opening_s,
             "chat_s": round(self.clock() - start, 1),
             "human_turns": human_turns,
             "chat_end": reason,
+            "reply_latency_avg_s": round(sum(self._latencies) / len(self._latencies), 1)
+            if self._latencies
+            else "",
+            "reply_latency_max_s": round(max(self._latencies), 1) if self._latencies else "",
+            "barge_ins": self._barge_ins,
+            "barge_refused": self._barge_refused,
+            "echoes": self._echoes,
+            "held_replies": self._held_replies,
         }
+
+    @staticmethod
+    def _stage(ready: bool, past_min: bool) -> str:
+        """Where the chat is, for the LLM."""
+        if ready and past_min:
+            return (
+                "The person has made up their mind and the vote starts right after this "
+                "reply. Respond to what they said in one short sentence. Do not ask a question."
+            )
+        if past_min:
+            return (
+                "The chat can end soon. If they seem decided, ask whether they are ready to vote."
+            )
+        return ""
 
     async def _chat_line(
         self, round_no, planned, claim, heard, stage, topic, hard_end
@@ -426,10 +720,11 @@ class Session:
         if hard_end - self.clock() < reserve:
             return None
         line = None
+        face = self._face_to_mention(heard)
         if self.brain:
             try:
                 # Friendly shows a thinking face while the reply is generated;
-                # professional stays still and silent (static eyes).
+                # neutral keeps its calm face while it thinks.
                 if self.mode is Mode.FRIENDLY:
                     await asyncio.wait_for(
                         self.robot.face("thinking", self._tint),
@@ -437,9 +732,9 @@ class Session:
                     )
                 line = await asyncio.wait_for(
                     self.brain.reply(
-                        self._context(round_no, planned, claim, stage, topic),
+                        self._context(round_no, planned, claim, stage, topic, face),
                         heard,
-                        face=self._face_to_mention(),
+                        face=face,
                         first_round=round_no == 1,
                         topic=topic,
                     ),
@@ -449,7 +744,11 @@ class Session:
                 pass
         scripted = line is None
         if scripted:
-            line = self.dialogue.persuade(self.tracker.current(), claim)
+            line = (  # same face cap
+                self.dialogue.silence_question()
+                if heard is None
+                else self.dialogue.persuade(face or "neutral", claim)
+            )
         if speech_seconds(line.text) > hard_end - self.clock():
             scripted = True
             line = fallback
@@ -468,6 +767,9 @@ class Session:
 
         # ---- CHAT --------------------------------------------------------
         self._tint = None  # normal eyes while talking
+        self._face_said, self._face_mentions = False, 0  # face talk: at most once per round
+        self._barge_ins = self._barge_refused = self._echoes = self._held_replies = 0
+        self._latencies = []
         self.tracker.pop_phase_counts()
         post = self._post_defect()
         topic = ("post_defect_lie" if post[0] else "post_defect") if post else ""
@@ -523,16 +825,14 @@ class Session:
         )
         await asyncio.sleep(min(REACTION_DELAY_S, cfg.result_s))
         reaction_expr = self.tracker.current()
-        reaction = self.dialogue.reaction(outcome, reaction_expr)
+        # Reactions may mention the face too, but not if that happened already this round.
+        react_to = "neutral" if self._face_said else reaction_expr
+        reaction = self.dialogue.reaction(outcome, react_to)
         if hurt:  # show sadness: sad eyes (red), head down
             reaction = Line(reaction.text, "sad", "look_down")
         await self._perform(reaction, dialogue_log)
         if self.brain:
             self.brain.note_robot_line(reaction.text)
-            # Write the next opening while the result is shown. After a robot defection the
-            # next round opens with a fixed line about it instead.
-            if round_no < cfg.rounds and planned != D:
-                self._next_opening = asyncio.create_task(self._llm_opening(round_no + 1))
         await asyncio.sleep(max(0.0, cfg.result_s - REACTION_DELAY_S))
         self._tint = None
 
@@ -558,6 +858,7 @@ class Session:
             expr_trust=expr_trust,
             expr_vote=expr_vote,
             expr_reaction=reaction_expr,
+            face_mentions=self._face_mentions,
             dialogue=dialogue_log,
         )
         return outcome

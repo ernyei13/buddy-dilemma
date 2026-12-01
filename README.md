@@ -17,7 +17,7 @@ log can go to a Google Sheet (see [Data](#data)).
 |---|---|---|
 | Facial expression | browser, laptop GPU/CPU | MediaPipe Face Landmarker |
 | Speech to text | laptop CPU | faster-whisper (`base.en`) |
-| Conversation | laptop | Ollama (`qwen2.5:3b`) |
+| Conversation | laptop | Ollama (`gemma3:4b`) |
 | Text to speech | the robot's own voice, or a local macOS voice (mock) | — |
 
 ## The game
@@ -32,19 +32,59 @@ log can go to a Google Sheet (see [Data](#data)).
   previous one (and Misty queues lines instead of dropping the current one). The LLM is told
   to talk in rounds, and any "today / yesterday / tomorrow" it still says is rewritten to
   "this / last / next round".
+- **Misty never talks over the person:** a turn ends only after **1.2 s** of quiet (start
+  screen: "End of turn pause"). While the person talks, or their words are still being
+  transcribed, Misty doesn't speak up after a silence and doesn't start a reply; a reply
+  already being written is dropped if they start talking again, and she answers everything
+  they said instead.
+- **Talking over Misty stops her** (start screen: "Stop Misty when talked over"), but only
+  for real words. The laptop mic beside Misty also hears her own voice and her motors, so when
+  it hears something loud over her (0.6 s at 2.5 times her voice level, never in the first
+  1.2 s of a line), it sends that audio to speech recognition first: she stops only if it is
+  at least two words that are not from her own sentence. The intro and each round's opening
+  always play in full. Each check is printed in the browser console
+  (`[voice] barge-in? level … vs robot …`) and refused ones are counted in the log.
+- **Her own voice is never taken as the participant:** speech that starts while Misty talks
+  or within 2 s after, and mostly repeats her last lines, is ignored (logged as
+  "(ignored: Misty's own voice: …)").
+- **No long silences after her lines:** Misty reports when she finishes a sentence; if that
+  signal doesn't arrive, the app waits only 1.5 s past the estimated speaking time. The start
+  screen shows "finished-speaking signal ✅" once Misty's signal has arrived.
+- **Speech bubble:** while Misty speaks, an animated bubble (no text) shows in the top-left
+  corner, pointing at her. The laptop stands to Misty's right.
+- **Intro:** round 1 starts with how the game works (chat, then the trust question, then the
+  vote), the points (both cooperate 3 each, both defect 1 each, defector 5 and cooperator 0;
+  taken from the payoff settings) and "tell me when you're ready to vote".
+- **Something to talk about:** every round opens with what happened last round, Misty's plan
+  for this round (what she claims) and an easy question. These openings are fixed lines, not
+  LLM text, so the plan is always exactly her claim. When the person is silent, Misty
+  offers a topic (last round, their plan, the score) instead of a generic push to cooperate.
+  When the person says something, her reply is about what they said.
 - **Chat length adapts** to the conversation: round 1 lasts **30–120 s**, later rounds
-  **15–60 s**. After the minimum, the chat ends when the person says they've decided or want to
-  vote ("I'll cooperate", "I'm ready", "let's vote"), or stays silent after two nudges from the
-  robot. The same keyword rule applies in both modes. At the maximum it always ends. There is no
-  countdown during the chat.
+  **15–60 s**, counted from when Misty has finished her opening (and in round 1 the intro), so
+  that time is all for talking. After the minimum, the chat ends when the person says they've decided or want to
+  vote ("I'll cooperate", "I'm ready", "let's vote"), or accepts Misty's offer to vote (see
+  below). The same keyword rule applies in both modes. At the maximum it always ends. There is
+  no countdown during the chat.
+- **Breaking the silence:** after **10 s** without a word, Misty asks a question. Before the
+  minimum chat time it's about what they think of the situation ("What do you think of the
+  game so far?", or an LLM question about last round, their plan, trust). After the minimum
+  she asks whether they'd like to vote ("Shall we vote now, or is something on your mind?"):
+  a yes ("yes", "sure", "okay", "why not") or no answer at all goes to the vote; anything else
+  and they keep talking.
 - **After the robot defects**, the next round opens on that defection with a fixed line, and the
   first two LLM replies stay on that topic. In friendly mode the robot apologizes with empathy
   and asks how they feel or whether they still trust it. In neutral mode it states the facts
   (what it said, what it did, the points) without explaining its strategy, and asks a factual
   question ("Did you expect that outcome?").
 - **Robot's votes:** C, D, C, C, then **copycat** (it plays what the person played the round before).
-- **Lies:** in **3 rounds per game** (default 2, 5, 7) the robot says it will do the opposite of
-  what it really does.
+- **Lies:** in the lie rounds (default 2, 5, 7) Misty lies **only when she is going to
+  defect**: she says she will cooperate. When she is going to cooperate she says so truthfully.
+  Round 2 always has a lie (she always defects there); in rounds 5 and 7 it depends on the
+  person's previous vote (copycat), so a game has **1 to 3 lies** (column `lied`). The LLM is only ever told what Misty *claims*, never her real vote, so
+  it cannot give the lie away; replies that mention secrets, tricks, lies or strategies are
+  rewritten or replaced by a scripted line, and Misty never explains that she copies the
+  person's last vote.
 - **Red eyes (friendly mode only):** when the robot cooperated but the person defected, its eyes
   turn red at the reveal and it shows sadness (sad face, head down). On Misty these are red
   versions of its own eye images, plus a red chest LED.
@@ -54,8 +94,8 @@ log can go to a Google Sheet (see [Data](#data)).
 
 | Mode | How the robot behaves | Reacts to your face |
 |---|---|---|
-| `friendly` | Warm and very expressive: big emotions, head and arm gestures, comments on how you look and feel, pushes hard for cooperation | yes |
-| `neutral` | Like a machine: no emotions or gestures, professional, pragmatic, argues with points and logic | no (control) |
+| `friendly` | Warm and very expressive: big emotions, head and arm gestures, mirrors your expression with her own face, mentions it in words at most once per round, pushes warmly for cooperation | yes |
+| `neutral` | Calm and professional: Misty's normal open, blinking eyes but no emotional faces; small, slow movements (a small nod, slight tilt, glance aside, one arm a little forward) on about 60% of lines; pragmatic, argues with points and logic | no (control) |
 
 ## Setup (once)
 
@@ -65,7 +105,7 @@ Needs Python 3.10+, [uv](https://docs.astral.sh/uv/) and [Ollama](https://ollama
 uv sync
 brew install ollama            # or the installer from ollama.com
 ollama serve                   # leave running (the macOS app does this for you)
-ollama pull qwen2.5:3b         # ~1.9 GB; smarter but slower: qwen2.5:7b
+ollama pull gemma3:4b          # ~3.4 GB; ~2 s per reply on an M1 Pro (qwen2.5:3b: faster, weaker)
 uv run python tools/fetch_assets.py   # face model + Whisper model for offline use
 ```
 
@@ -103,7 +143,7 @@ hide the conversation log · `1`–`7` answer the trust question (only while it 
                                                          ▼
  START ─► session.py: CHAT 15–60 s ─► VOTE 10 s ─► RESULT ─► next round
               │  robot vote = game.py strategy for the mode
-              │  reply      = llm.py (Ollama) with mode + real vote + face + topic
+              │  reply      = llm.py (Ollama) with mode + claimed vote + face + topic
               │               (falls back to dialogue.py scripted lines)
               ▼
           Robot interface: say / face / gesture / led
@@ -111,8 +151,9 @@ hide the conversation log · `1`–`7` answer the trust question (only while it 
               └─ RemoteRobot → Buddy app over WebSocket (docs/protocol.md)
 ```
 
-During the chat Buddy replies to each thing the person says. If they stay quiet for 6 s, Buddy
-speaks up. The mic is muted while Buddy talks so it doesn't hear itself.
+During the chat Misty replies to each thing the person says. If they stay quiet for 10 s, she
+breaks the silence with a question (or, past the minimum chat time, an offer to vote). The mic is muted while she talks so it doesn't hear her (except to notice the person
+talking over her).
 
 | File | What it does |
 |---|---|
@@ -147,9 +188,9 @@ speaks and its eyes show the expression.
    ```
 4. Open http://localhost:8000. The start screen shows "Robot: Misty — connected ✅".
 
-By default the app uses **Misty's own camera** for facial expressions (about 3 frames per
-second; your self-view shows Misty's view). Use `--camera laptop` to use the laptop webcam
-instead. The microphone is always the laptop's, so place it in front of the participant. The robot introduces itself as
+Facial expressions come from **Misty's own camera** (one photo per second,
+`robot_camera_interval_s`; your self-view shows Misty's view). Every photo keeps Misty busy for
+a moment, so don't poll faster. Use `--camera laptop` to use the laptop webcam instead. The microphone is always the laptop's, so place it in front of the participant. The robot introduces itself as
 "Misty". Tune eye images and movements in `src/pd_hri/robot/misty.py` (the `EYES` and
 `GESTURES` tables). If a head move goes the wrong way, flip its sign there.
 
@@ -173,10 +214,18 @@ and the LLM all stay on the laptop.
 ## Data
 
 Each session writes `data/<date>_<participant>_<mode>.csv` with one row per round: votes,
-points, the trust answer and how long it took (`trust`, `trust_time_s`), vote time, chat length (`chat_s`), how often the person spoke (`human_turns`), why the
-chat ended (`chat_end`: ready / silence / max / operator), whether it opened on the robot's
-defection (`topic`),
-expression counts (chat, trust question, vote), the expression right after the reveal, and the
+points, the trust answer and how long it took (`trust`, `trust_time_s`), vote time, how long
+the person waited for each answer (`reply_latency_avg_s`, `reply_latency_max_s`: end of their
+speech to Misty being told to speak), how long
+Misty's opening took (`opening_s`, with the intro in round 1), conversation length after it
+(`chat_s`), how often the person spoke (`human_turns`), why the
+chat ended (`chat_end`: ready / vote_offer (said yes to "Shall we vote?") / silence (no answer
+to it) / max / operator), whether it opened on the robot's
+defection (`topic`), how often the person talked over Misty and she stopped (`barge_ins`), how
+often a reply was dropped because they kept talking (`held_replies`), how often the mic heard
+something over Misty that was not the person (`barge_refused`), how often her own voice was
+ignored (`echoes`), how many lines mentioned
+their face (`face_mentions`), expression counts (chat, trust question, vote), the expression right after the reveal, and the
 full dialogue (`Misty: … | Human: …`). The `data/` folder is git-ignored. **Never commit
 participant data.**
 

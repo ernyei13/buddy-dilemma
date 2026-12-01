@@ -20,6 +20,7 @@ Every message is one JSON object with a `cmd` field.
 | `face`    | `mood`          | `neutral` `happy` `sad` `angry` `surprised` `thinking` `listening`     | show that facial expression                   |
 | `gesture` | `name`          | `nod` `shake` `tilt` `look_down` `celebrate`                           | play a short (≤ 2 s) head/body movement        |
 | `led`     | `color`         | `#rrggbb`                                                               | set body LEDs (ignore if unsupported)         |
+| `stop`    | —               | —                                                                       | stop the current sentence now (the person talked over the robot); ignore if unsupported |
 
 A dialogue line is sent as `face` → `gesture` (optional) → `say`, back to back. While the
 laptop waits for the LLM, it sends `face: thinking`.

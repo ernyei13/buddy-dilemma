@@ -18,6 +18,8 @@ let phase = null;
 let timerHandle = null;
 let manualLabel = null; // keyboard override for testing without a camera
 let robotSpeakingUntil = 0; // mic is muted while the robot talks (avoids hearing itself)
+let lastSayAt = 0; // when the robot started its current line
+let robotStoppedAt = 0; // when the server last stopped the robot (the person talked over it)
 let selfViewByKey = null; // self-view: shown on the start screen, hidden in the game unless E
 
 // ---------------------------------------------------------------- socket
@@ -63,8 +65,11 @@ const robotName = () => status.robot_name ?? "Misty";
 function onStatus(s) {
   status = s;
   document.querySelectorAll(".robot-name").forEach((el) => (el.textContent = robotName()));
+  const doneSignal = s.speech_done_seen
+    ? " · finished-speaking signal ✅"
+    : " · finished-speaking signal not seen yet";
   $("chk-robot").textContent = s.robot === "misty"
-    ? `Robot: Misty at ${s.misty_ip} — ${s.robots_connected ? "connected ✅" : "NOT reachable ❌"}`
+    ? `Robot: Misty at ${s.misty_ip} — ${s.robots_connected ? "connected ✅" : "NOT reachable ❌"}${doneSignal}`
     : s.robot === "buddy"
     ? `Robot: Buddy — ${s.robots_connected ? "connected ✅" : "NOT connected ❌"}`
     : `Robot: mock avatar on this screen · ${s.config.rounds} rounds`;
@@ -103,6 +108,8 @@ function fillSettings(c) {
   $("set-chat-max").value = c.chat_max_s;
   $("set-vote").value = c.vote_s;
   $("set-lies").value = c.lie_rounds;
+  $("set-turn").value = c.end_of_turn_s;
+  $("set-barge").checked = c.barge_in;
 }
 
 $("start-btn").onclick = () => {
@@ -118,6 +125,8 @@ $("start-btn").onclick = () => {
       chat_max_s: $("set-chat-max").value,
       vote_s: $("set-vote").value,
       lie_rounds: $("set-lies").value,
+      end_of_turn_s: $("set-turn").value,
+      barge_in: $("set-barge").checked,
     },
   });
 };
@@ -232,14 +241,28 @@ if ("speechSynthesis" in window) {
   speechSynthesis.onvoiceschanged = pickVoice;
 }
 
+// Is the robot speaking? (drives the speech bubble and mutes the mic)
+const robotTalking = () =>
+  performance.now() < robotSpeakingUntil || Boolean(window.speechSynthesis?.speaking);
+setInterval(() => $("bubble").classList.toggle("on", phase !== null && robotTalking()), 100);
+
+function stopRobotSpeech() {
+  robotSpeakingUntil = 0;
+  robotStoppedAt = performance.now();
+  if (status.robot === "mock" && "speechSynthesis" in window) speechSynthesis.cancel();
+}
+
 function onRobot(cmd) {
   const mock = status.robot === "mock";
+  if (cmd.cmd === "stop") return stopRobotSpeech();
   if (cmd.cmd === "say") {
     addChat("robot", cmd.text, cmd.source ?? "script");
+    lastSayAt = performance.now();
     // Misty / Buddy report when they finish (robot_speech_done); until then keep the mic muted
     // even if their voice is slower than the estimate, so the mic never hears the robot.
     const est = cmd.est_s ?? 3;
-    robotSpeakingUntil = performance.now() + (mock ? est : est * 1.5 + 3) * 1000;
+    // (if the robot never reports it, unmute 1.5 s after the estimate: no long dead air)
+    robotSpeakingUntil = performance.now() + (mock ? est : est + 1.5) * 1000;
     if (mock && "speechSynthesis" in window) {
       speechSynthesis.cancel();
       const u = new SpeechSynthesisUtterance(cmd.text);
@@ -283,8 +306,10 @@ setInterval(() => manualLabel && send({ type: "expression", label: manualLabel }
 
 // Robot camera: fetch frames from the laptop server (which gets them from Misty) in a loop.
 function pumpRobotCamera(img) {
+  // one photo per robot_camera_interval_s: each photo keeps Misty busy and slows her commands
+  const every = (status.config?.robot_camera_interval_s ?? 1) * 1000;
   const next = (delay) => setTimeout(() => { img.src = `/api/robot-camera?t=${Date.now()}`; }, delay);
-  img.onload = () => next(30);
+  img.onload = () => next(every);
   img.onerror = () => next(1000);
   next(0);
 }
@@ -327,8 +352,17 @@ async function startMedia() {
   const micBox = document.querySelector(".mic");
   startVoice(stream, {
     isActive: () => phase === "chat",
-    isMuted: () => performance.now() < robotSpeakingUntil || Boolean(window.speechSynthesis?.speaking),
+    isMuted: robotTalking,
     onUtterance: (pcm16) => send({ type: "audio", pcm16 }),
+    // tell the server when the person talks, so the robot never starts a line over them
+    onSpeechStart: () => send({ type: "voice", active: true }),
+    onSpeechEnd: (sent) => send({ type: "voice", active: false, sent }),
+    // not in the first 1.2 s of a line (mic gain settling); the server decides and, if it
+    // stops the robot, the "stop" command unmutes the mic (onRobot)
+    canBargeIn: () => $("set-barge").checked && performance.now() - lastSayAt > 1200,
+    onBargeIn: (pcm16) => send({ type: "barge_in", pcm16 }),
+    robotWasStopped: () => performance.now() - robotStoppedAt < 1000,
+    endSilenceMs: () => Number($("set-turn").value || 1.2) * 1000,
     onLevel: (rms, state) => {
       $("mic-level").style.width = `${Math.min(100, rms * 600)}%`;
       micBox.className = `mic ${state}`;
