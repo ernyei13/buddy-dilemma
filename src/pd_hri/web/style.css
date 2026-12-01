@@ -79,7 +79,6 @@ header {
   font-size: 22px;
 }
 .scores { display: flex; gap: 24px; }
-.scores .goal { opacity: 0.6; font-size: 0.75em; }
 main {
   flex: 1;
   min-height: 0;
@@ -121,7 +120,16 @@ main {
 .msg small { display: block; color: var(--muted); font-size: 12px; }
 .msg.human small { color: #cfe2ff; }
 
+main:has(#chat.hidden) { grid-template-columns: 1fr; }
+
+#trust { display: flex; flex-direction: column; gap: 8px; width: min(640px, 100%); }
+#trust .scale { display: grid; grid-template-columns: repeat(7, 1fr); gap: 10px; }
+.trust-btn { font-size: 28px; padding: 18px 0; background: var(--card); }
+.trust-btn.chosen, .trust-btn.chosen:disabled { background: #1f5f9e; outline: 3px solid #cfe2ff; opacity: 1; }
+#trust .anchors { display: flex; justify-content: space-between; color: var(--muted); font-size: 16px; }
+
 #vote { display: flex; gap: 24px; flex-wrap: wrap; justify-content: center; }
+.vote-btn:disabled { opacity: 0.3; cursor: not-allowed; }
 .vote-btn { font-size: 30px; padding: 28px 48px; min-width: 240px; }
 .vote-btn.coop { background: var(--coop); }
 .vote-btn.defect { background: var(--defect); }

@@ -4,7 +4,7 @@ import json
 import httpx
 
 from pd_hri.game import Mode
-from pd_hri.llm import MODE_PROMPTS, Brain
+from pd_hri.llm import MODE_PROMPTS, Brain, no_days
 
 
 def brain_with(handler, mode=Mode.FRIENDLY) -> Brain:
@@ -161,3 +161,13 @@ def test_angle_changes_every_turn():
     b = Brain(Mode.FRIENDLY, "m")
     angles = [b._pick_angle() for _ in range(4)]
     assert len(set(angles)) == 4
+
+
+def test_no_days_talks_in_rounds():
+    assert no_days("How are you today?") == "How are you?"
+    assert no_days("Yesterday you defected, but today let's team up!") == (
+        "Last round you defected, but this round let's team up!"
+    )
+    assert no_days("Today's round matters.") == "This round matters."
+    assert no_days("See you tomorrow") == "See you next round"
+    assert no_days("Let's cooperate this round.") == "Let's cooperate this round."

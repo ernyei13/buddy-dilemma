@@ -1,7 +1,7 @@
 """All tunable study parameters in one place.
 
-The round settings (rounds, chat lengths, vote time, lie rounds, point goal) can also be
-changed on the start screen before each session.
+The round settings (rounds, chat lengths, vote time, lie rounds) can also be changed on
+the start screen before each session.
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ class Config:
 
     @property
     def robot_name(self) -> str:
-        return "Misty" if self.robot == "misty" else "Buddy"
+        return "Buddy" if self.robot == "buddy" else "Misty"  # the mock avatar is Misty too
 
     # ---- Round structure (editable on the start screen) -------------------------------------
     rounds: int = 8
@@ -33,6 +33,9 @@ class Config:
     chat_max_s: float = 60.0
     silent_nudges_to_end: int = 2  # unanswered nudges in a row that end the chat (after min)
     vote_s: float = 10.0
+    # Before each vote the person rates "How much do you trust <robot>?" (1-7); the vote buttons
+    # unlock after that. Not timed into the vote; after this long without an answer, move on.
+    trust_max_s: float = 60.0
     result_s: float = 6.0
 
     # Robot strategy: this opening pattern, then copycat (plays the human's previous vote).
@@ -43,15 +46,16 @@ class Config:
     # the person defected.
     red_eyes_when_betrayed: bool = True
 
-    # Participant's objective: score at least this many points over the game. Against the
-    # robot's strategy, always cooperating gives 21 and always defecting 20 (8 rounds), so
-    # reaching 24 means deciding when to trust the robot.
-    point_goal: int = 24
     # After the robot defected, the next round's chat is about that defection: the opening
     # line, then this many LLM replies stay on the topic.
     defect_topic_turns: int = 2
 
     # Conversation (all local): Ollama LLM + faster-whisper speech recognition.
+    # Optional Google Sheet copy of the log: the Apps Script web app URL (tools/google_sheet.gs)
+    # and its token. Empty URL = local CSV only.
+    sheet_url: str = ""
+    sheet_token: str = ""
+
     use_llm: bool = True
     llm_model: str = "qwen2.5:3b"  # small + fast; better: qwen2.5:7b
     ollama_url: str = "http://localhost:11434"

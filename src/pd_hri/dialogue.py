@@ -33,22 +33,19 @@ class Line:
 L = Line  # short alias for the tables
 
 # ---------------------------------------------------------------------------
-# Intro / vote / goodbye. {name} is replaced by the robot's name, {goal} by the person's
-# point goal.
+# Intro / vote / goodbye. {name} is replaced by the robot's name.
 # ---------------------------------------------------------------------------
 INTRO = {
     Mode.FRIENDLY: [
         L(
             "Hi, I'm {name}! I'm so happy you're here. Each round we talk, then we both "
-            "secretly choose to cooperate or defect. Your goal is at least {goal} points. "
-            "Tell me when you're ready to vote!",
+            "secretly choose to cooperate or defect. Tell me when you're ready to vote!",
             "happy",
             "wave",
         ),
         L(
             "Hello there, I'm {name}! Let's play a little game: we chat, then we each pick "
-            "cooperate or defect in secret. Try to get {goal} points or more. Just tell me "
-            "when you're ready to vote!",
+            "cooperate or defect in secret. Just tell me when you're ready to vote!",
             "happy",
             "wave",
         ),
@@ -56,8 +53,7 @@ INTRO = {
     Mode.NEUTRAL: [
         L(
             "Hello. I am {name}. Each round we talk, then we both choose cooperate or defect "
-            "in secret. Your goal is to score at least {goal} points. Tell me when you are "
-            "ready to vote."
+            "in secret. Tell me when you are ready to vote."
         ),
     ],
 }
@@ -394,12 +390,9 @@ REACTIONS = {
 
 
 class Dialogue:
-    def __init__(
-        self, mode: Mode, rng: random.Random | None = None, name: str = "Buddy", goal: int = 24
-    ):
+    def __init__(self, mode: Mode, rng: random.Random | None = None, name: str = "Misty"):
         self.mode = mode
         self.name = name
-        self.goal = goal
         self.rng = rng or random.Random()
         self._used: set[str] = set()
         self._last: Line | None = None
@@ -415,8 +408,7 @@ class Dialogue:
 
     def intro(self) -> Line:
         line = self._pick(INTRO[self.mode])
-        text = line.text.replace("{name}", self.name).replace("{goal}", str(self.goal))
-        return Line(text, line.face, line.gesture)
+        return Line(line.text.replace("{name}", self.name), line.face, line.gesture)
 
     def vote(self) -> Line:
         return self._pick(VOTE[self.mode])

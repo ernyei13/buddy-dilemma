@@ -20,5 +20,8 @@ data/*
 # Buddy Android app: SDK login (see buddy_app/README.md)
 buddy_app/credentials.gradle
 
+# Google Sheet web app URL + token (see README, Data)
+sheet.env
+
 # Downloaded models (tools/fetch_assets.py)
 src/pd_hri/web/vendor/

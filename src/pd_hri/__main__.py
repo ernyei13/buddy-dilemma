@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import socket
 
 import uvicorn
@@ -32,13 +33,23 @@ def main() -> None:
         help="camera for facial expressions (default: robot for Misty, else laptop)",
     )
     p.add_argument("--rounds", type=int, default=Config.rounds)
-    p.add_argument("--goal", type=int, default=Config.point_goal, help="participant point goal")
     p.add_argument("--vote", type=float, default=Config.vote_s, help="vote seconds")
     p.add_argument("--port", type=int, default=Config.port)
     p.add_argument(
         "--fast", action="store_true", help="short timings for testing (chats 10-30 s / 5-20 s)"
     )
     p.add_argument("--no-llm", action="store_true", help="scripted lines only, no Ollama")
+    p.add_argument(
+        "--sheet-url",
+        default=os.environ.get("PD_HRI_SHEET_URL", ""),
+        help="Google Apps Script web app URL: copy every round to a Google Sheet "
+        "(or set PD_HRI_SHEET_URL)",
+    )
+    p.add_argument(
+        "--sheet-token",
+        default=os.environ.get("PD_HRI_SHEET_TOKEN", ""),
+        help="the TOKEN set in tools/google_sheet.gs (or set PD_HRI_SHEET_TOKEN)",
+    )
     p.add_argument("--llm-model", default=Config.llm_model, help="Ollama model name")
     p.add_argument("--stt-model", default=Config.stt_model, help="faster-whisper model size")
     args = p.parse_args()
@@ -48,10 +59,11 @@ def main() -> None:
         misty_ip=args.misty_ip,
         camera=args.camera or ("robot" if args.robot == "misty" else "laptop"),
         rounds=args.rounds,
-        point_goal=args.goal,
         vote_s=args.vote,
         port=args.port,
         use_llm=not args.no_llm,
+        sheet_url=args.sheet_url,
+        sheet_token=args.sheet_token,
         llm_model=args.llm_model,
         stt_model=args.stt_model,
     )

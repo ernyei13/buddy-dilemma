@@ -41,23 +41,30 @@ def fast_config(tmp_path, rounds=3, **kw):
         chat_max_s=0.3,
         silence_nudge_s=0.02,
         vote_s=0.2,
+        trust_max_s=0.05,  # nobody answers the trust question unless a test does
         result_s=0.01,
         min_turn_s=0.0,
     )
     return Config(rounds=rounds, data_dir=tmp_path, **(timing | kw))
 
 
-def run_session(tmp_path, mode, human_votes, **cfg_kw):
+def run_session(tmp_path, mode, human_votes, trust=None, **cfg_kw):
+    """Play a game; trust: the 1-7 answers per round (None: no answers)."""
     from pd_hri.session import Session
 
     cfg = fast_config(tmp_path, rounds=len(human_votes), **cfg_kw)
+    if trust:
+        cfg.trust_max_s = 2.0
     robot = RecordingRobot()
     states = []
     votes = iter(human_votes)
+    answers = iter(trust or [])
     holder = {}
 
     async def broadcast(msg):
         states.append(msg)
+        if msg.get("phase") == "trust" and trust:
+            asyncio.get_running_loop().call_later(0.02, holder["s"].submit_trust, next(answers))
         if msg.get("phase") == "vote":
             v = next(votes)
             if v:
@@ -115,7 +122,7 @@ def test_first_round_has_its_own_chat_limits(tmp_path):
     assert 0.4 <= float(rows[0]["chat_s"]) < 1.0
     assert float(rows[1]["chat_s"]) < 0.3
     chat = next(m for m in states if m.get("phase") == "chat")
-    assert chat["duration"] == 0 and chat["goal"] == 24  # no countdown; goal on screen
+    assert chat["duration"] == 0  # open-ended: no countdown on the screen
 
 
 def test_neutral_mode_has_no_emotions_or_gestures(tmp_path):
@@ -276,6 +283,7 @@ def test_interactive_chat_replies_to_speech(tmp_path):
         first_chat_min_s=0.1,
         first_chat_max_s=0.6,
         vote_s=0.05,
+        trust_max_s=0.05,
         result_s=0.01,
         silence_nudge_s=10.0,
         min_turn_s=0.1,
@@ -305,10 +313,8 @@ def test_interactive_chat_replies_to_speech(tmp_path):
     assert "facial expression right now: doubtful" in brain.contexts[0]
     assert "Human: will you cooperate?" in rows[0]["dialogue"]
     assert "Misty: reply to will you cooperate?" in rows[0]["dialogue"]
-    assert "24 points" in rows[0]["dialogue"]  # the intro gives the person's goal
-    assert "goal is at least 24 points (24 still needed)" in brain.contexts[0]
+    assert "ready to vote" in rows[0]["dialogue"]  # the intro explains how the chat ends
     assert rows[0]["chat_end"] == "max" and rows[0]["human_turns"] == "1"
-    assert rows[0]["goal"] == "24" and rows[0]["goal_met"] == "0"
     assert s.add_speech("too late") is False  # speech is ignored outside the chat
 
 
@@ -421,3 +427,71 @@ def test_stalled_reply_is_cancelled_before_vote(tmp_path, monkeypatch):
                 assert ("face", "thinking", None) in robot.calls
 
         asyncio.run(main())
+
+
+def test_trust_question_comes_before_the_vote_and_is_logged(tmp_path):
+    session, _, states, rows = run_session(tmp_path, Mode.FRIENDLY, [C, D], trust=[6, 2])
+    phases = [m["phase"] for m in states if m.get("type") == "state"]
+    assert phases[:4] == ["chat", "trust", "vote", "result"]
+    assert [r["trust"] for r in rows] == ["6", "2"]
+    assert all(0 < float(r["trust_time_s"]) < 1 for r in rows)
+    assert session.submit_trust(4) is False  # only during the trust question
+
+
+def test_trust_answers_are_validated_and_missing_answers_logged_empty(tmp_path):
+    from pd_hri.session import Session
+
+    async def noop(_):
+        pass
+
+    async def main():
+        s = Session(
+            fast_config(tmp_path), Mode.NEUTRAL, "P", RecordingRobot(), noop, ExpressionTracker()
+        )
+        s._accepting_trust = True
+        bad = [s.submit_trust(v) for v in (0, 8, "x", None)]
+        ok, again = s.submit_trust("5"), s.submit_trust(3)
+        s.logger.close()
+        return bad, ok, again, s._trust
+
+    bad, ok, again, value = asyncio.run(main())
+    assert bad == [False] * 4 and ok and not again and value == 5
+    _, _, _, rows = run_session(tmp_path / "none", Mode.NEUTRAL, [C])
+    assert rows[0]["trust"] == "" and rows[0]["trust_time_s"] == ""
+
+
+def test_robot_finishes_its_sentence_before_the_next_one(tmp_path, monkeypatch):
+    monkeypatch.setattr("pd_hri.session.speech_seconds", lambda _: 0.2)
+    from pd_hri.dialogue import Line
+    from pd_hri.session import Session
+
+    events = []
+    holder = {}
+
+    class TimedRobot(RecordingRobot):
+        async def say(self, text):
+            events.append(("say", text))
+            loop = asyncio.get_running_loop()
+            loop.call_later(0.1, lambda: (events.append(("done", text)), holder["s"].speech_done()))
+
+    async def noop(_):
+        pass
+
+    async def main():
+        s = Session(
+            fast_config(tmp_path), Mode.NEUTRAL, "P", TimedRobot(), noop, ExpressionTracker()
+        )
+        s.speech_events = True
+        holder["s"] = s
+        await s._perform(Line("first line"))
+        await s._perform(Line("second line"))  # right away, e.g. two quick messages
+        await s._finish_speaking()
+        s.logger.close()
+
+    asyncio.run(main())
+    assert events == [
+        ("say", "first line"),
+        ("done", "first line"),
+        ("say", "second line"),
+        ("done", "second line"),
+    ]

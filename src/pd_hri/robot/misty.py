@@ -332,7 +332,8 @@ class MistyRobot:
         if text.strip():
             await self._post(
                 "/api/tts/speak",
-                {"Text": text, "Flush": True, "UtteranceId": uuid.uuid4().hex},
+                # Flush=False: a new line waits for the current one instead of cutting it off
+                {"Text": text, "Flush": False, "UtteranceId": uuid.uuid4().hex},
             )
 
     async def face(self, mood: str, tint: str | None = None) -> None:

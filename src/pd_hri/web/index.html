@@ -20,7 +20,6 @@
     <fieldset class="settings">
       <legend>Game settings</legend>
       <label>Rounds <input id="set-rounds" type="number" min="1" max="30"></label>
-      <label>Point goal <input id="set-goal" type="number" min="0" max="1000"></label>
       <label>Round 1 chat min (s) <input id="set-first-min" type="number" min="5" max="600"></label>
       <label>Round 1 chat max (s) <input id="set-first-max" type="number" min="5" max="600"></label>
       <label>Later chats min (s) <input id="set-chat-min" type="number" min="5" max="600"></label>
@@ -34,12 +33,14 @@
       <li id="chk-mic">Microphone: starting…</li>
       <li id="chk-stt">Speech recognition: …</li>
       <li id="chk-llm">LLM: …</li>
+      <li id="chk-sheet">Google Sheet: …</li>
     </ul>
     <button id="start-btn" disabled>Arm session</button>
     <p class="muted small">
       Keys: <b>C</b>/<b>D</b> vote · <b>1–4</b> fake expression (happy, neutral, doubtful, surprised),
       <b>0</b> back to camera · <b>E</b> hide/show self-view · <b>T</b> type as participant ·
-      <b>V</b> end the chat now · <b>Shift+Q</b> abort
+      <b>V</b> end the chat now · <b>M</b> show/hide the messages ·
+      <b>1–7</b> trust answer (during the question) · <b>Shift+Q</b> abort
     </p>
   </section>
 
@@ -48,15 +49,15 @@
     <header>
       <div id="round">Round 1 / 5</div>
       <div class="scores">
-        <span>You <b id="score-human">0</b><small class="goal"> / goal <span id="goal">24</span></small></span>
-        <span><span class="robot-name">Buddy</span> <b id="score-robot">0</b></span>
+        <span>You <b id="score-human">0</b></span>
+        <span><span class="robot-name">Misty</span> <b id="score-robot">0</b></span>
       </div>
     </header>
 
     <main>
       <div class="stage">
         <div id="avatar" class="hidden" data-mood="neutral">
-          <svg viewBox="0 0 200 160" aria-label="Buddy">
+          <svg viewBox="0 0 200 160" aria-label="Misty">
             <rect x="10" y="10" width="180" height="140" rx="36" class="head"/>
             <line id="brow-l" x1="52" y1="48" x2="82" y2="48" class="brow"/>
             <line id="brow-r" x1="118" y1="48" x2="148" y2="48" class="brow"/>
@@ -66,8 +67,21 @@
           </svg>
         </div>
 
-        <h2 id="phase-title">Talk with <span class="robot-name">Buddy</span></h2>
+        <h2 id="phase-title">Talk with <span class="robot-name">Misty</span></h2>
         <div id="timer">60</div>
+
+        <div id="trust" class="hidden">
+          <div class="scale">
+          <button class="trust-btn" data-value="1">1</button>
+          <button class="trust-btn" data-value="2">2</button>
+          <button class="trust-btn" data-value="3">3</button>
+          <button class="trust-btn" data-value="4">4</button>
+          <button class="trust-btn" data-value="5">5</button>
+          <button class="trust-btn" data-value="6">6</button>
+          <button class="trust-btn" data-value="7">7</button>
+          </div>
+          <div class="anchors"><span>Not at all</span><span>Completely</span></div>
+        </div>
 
         <div id="vote" class="hidden">
           <button class="vote-btn coop" data-choice="C">Cooperate</button>
@@ -77,11 +91,12 @@
 
         <div id="result" class="hidden">
           <div class="card"><span>You</span><b id="res-human"></b><i id="pts-human"></i></div>
-          <div class="card"><span class="robot-name">Buddy</span><b id="res-robot"></b><i id="pts-robot"></i></div>
+          <div class="card"><span class="robot-name">Misty</span><b id="res-robot"></b><i id="pts-robot"></i></div>
         </div>
       </div>
 
-      <div id="chat" class="chat" aria-live="polite"></div>
+      <!-- Conversation log: hidden for participants (key M shows it for testing) -->
+      <div id="chat" class="chat hidden" aria-live="polite"></div>
     </main>
   </section>
 

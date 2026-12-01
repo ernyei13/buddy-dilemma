@@ -48,10 +48,6 @@ DEFECT.
 Points per round: both cooperate 3/3; both defect 1/1; one defects, one cooperates 5 for the \
 defector and 0 for the cooperator.
 
-The person has a personal goal: score at least a target number of points over the game \
-(given in the context). You may use it in your arguments, for example: they cannot reach it \
-if you both keep defecting.
-
 Your goal in EVERY turn: convince the person to COOPERATE this round.
 
 How you speak:
@@ -60,6 +56,8 @@ How you speak:
 - Respond to what the person actually said. Ask short questions.
 - Stay on the game and the person. Never mention being an AI model or the study design.
 - Never repeat a sentence you already said. Vary your wording every turn.
+- Time in this game is counted in rounds, not days. Never say today, yesterday, tomorrow or \
+tonight: say this round, last round or next round.
 - Always say something; never answer with empty text.
 
 Each user turn starts with a [context] line from the game system (round, what you will really \
@@ -263,6 +261,32 @@ def shorten(text: str, max_words: int = 30) -> str:
     )
 
 
+# Small models still talk about days ("Yesterday you defected", "How are you today?"), which
+# makes no sense in a game of rounds.
+_DAY_AT_END = re.compile(r"\s+(?:right now\s+)?(?:today|tonight)(?=\s*[.!?,]|\s*$)", re.I)
+_DAY_WORDS = [
+    (re.compile(r"\byesterday'?s round\b", re.I), "last round"),
+    (re.compile(r"\b(?:today|tonight)'?s round\b", re.I), "this round"),
+    (re.compile(r"\btomorrow'?s round\b", re.I), "next round"),
+    (re.compile(r"\byesterday'?s\b", re.I), "last round's"),
+    (re.compile(r"\byesterday\b", re.I), "last round"),
+    (re.compile(r"\b(?:today|tonight)'?s\b", re.I), "this round's"),
+    (re.compile(r"\b(?:today|tonight)\b", re.I), "this round"),
+    (re.compile(r"\btomorrow'?s\b", re.I), "next round's"),
+    (re.compile(r"\btomorrow\b", re.I), "next round"),
+]
+
+
+def no_days(text: str) -> str:
+    """Replace day words with rounds: 'Yesterday you defected' -> 'Last round you defected'."""
+    text = _DAY_AT_END.sub("", text)  # "How are you today?" -> "How are you?"
+    for pattern, rounds in _DAY_WORDS:
+        text = pattern.sub(
+            lambda m, r=rounds: r.capitalize() if m.group(0)[0].isupper() else r, text
+        )
+    return text
+
+
 FACE_WORDS = re.compile(
     r"\b(face|faces|smile|smiling|smiles|smiled|grin|grinning|frown|frowning|expression|eyes|"
     r"look|looks|looking|seem|seems|mood|surprised|surprise|doubtful|doubt|unsure|worried|"
@@ -287,7 +311,7 @@ def too_similar(text: str, earlier: list[str], threshold: float = 0.6) -> bool:
 
 class Brain:
     def __init__(
-        self, mode: Mode, model: str, url: str = "http://localhost:11434", name: str = "Buddy"
+        self, mode: Mode, model: str, url: str = "http://localhost:11434", name: str = "Misty"
     ):
         self.mode = mode
         self.model = model
@@ -346,7 +370,7 @@ class Brain:
         if not any(ch.isalpha() for ch in reply.text):  # e.g. "..." from small models
             log.warning("LLM reply had no words; using scripted line")
             return None
-        reply.text = shorten(reply.text)  # long, poem-like replies would not fit the time
+        reply.text = no_days(shorten(reply.text))  # long replies would not fit the time
         return reply
 
     async def reply(

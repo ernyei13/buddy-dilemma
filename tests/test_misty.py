@@ -49,6 +49,7 @@ def test_say_face_led_map_to_misty_api():
     for _, path, body in calls:
         by_path.setdefault(path, []).append(body)
     assert by_path["/api/tts/speak"][0]["Text"] == "Hello there"
+    assert by_path["/api/tts/speak"][0]["Flush"] is False  # queue, never cut off a sentence
     displays = [b["FileName"] for b in by_path["/api/images/display"]]
     assert displays == [EYES["happy"], EYES["neutral"]]
     assert {"red": 0, "green": 191, "blue": 255} in by_path["/api/led"]
@@ -106,7 +107,8 @@ def test_robot_name_follows_backend():
     from pd_hri.llm import Brain
 
     cfg = Config(robot="misty", misty_ip="1.2.3.4")
-    assert cfg.robot_name == "Misty" and Config().robot_name == "Buddy"
+    assert cfg.robot_name == "Misty" and Config().robot_name == "Misty"  # mock
+    assert Config(robot="buddy").robot_name == "Buddy"
     assert "I'm Misty" in Dialogue(Mode.FRIENDLY, name=cfg.robot_name).intro().text
     assert Brain(Mode.FRIENDLY, "m", name="Misty").system.startswith("You are Misty")
 

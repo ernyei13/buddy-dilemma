@@ -30,7 +30,7 @@ def test_every_situation_has_a_valid_line(mode):
         assert "{" not in line.text  # every placeholder filled in
         assert line.face in FACES
         assert line.gesture is None or line.gesture in GESTURES
-    assert "Misty" in lines[0].text and "24 points" in lines[0].text  # the person's goal
+    assert "Misty" in lines[0].text
 
 
 def test_post_defect_opening_is_explicit_and_fits_the_mode():

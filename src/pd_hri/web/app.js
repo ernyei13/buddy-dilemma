@@ -4,6 +4,7 @@ import { startVoice } from "./voice.js";
 const $ = (id) => document.getElementById(id);
 const PHASE_TITLES = {
   chat: "Talk with {robot}",
+  trust: "How much do you trust {robot}?",
   vote: "Vote now!",
   result: "Result",
   end: "Game over — thank you!",
@@ -17,6 +18,7 @@ let phase = null;
 let timerHandle = null;
 let manualLabel = null; // keyboard override for testing without a camera
 let robotSpeakingUntil = 0; // mic is muted while the robot talks (avoids hearing itself)
+let selfViewByKey = null; // self-view: shown on the start screen, hidden in the game unless E
 
 // ---------------------------------------------------------------- socket
 function connect() {
@@ -37,6 +39,7 @@ function handle(msg) {
     case "transcript": return addChat("human", msg.text);
     case "robot_speech_done": robotSpeakingUntil = performance.now() + 300; return;
     case "vote_ack": return onVoteAck();
+    case "trust_ack": return markTrust(msg.value);
     case "expression": return showExpression(msg.label);
   }
 }
@@ -55,7 +58,7 @@ const STT_TEXT = {
   error: "Speech recognition: unavailable ❌ (press T to type)",
 };
 
-const robotName = () => status.robot_name ?? "Buddy";
+const robotName = () => status.robot_name ?? "Misty";
 
 function onStatus(s) {
   status = s;
@@ -64,9 +67,15 @@ function onStatus(s) {
     ? `Robot: Misty at ${s.misty_ip} — ${s.robots_connected ? "connected ✅" : "NOT reachable ❌"}`
     : s.robot === "buddy"
     ? `Robot: Buddy — ${s.robots_connected ? "connected ✅" : "NOT connected ❌"}`
-    : `Robot: mock avatar on this screen · ${s.config.rounds} rounds, goal ${s.config.point_goal}`;
+    : `Robot: mock avatar on this screen · ${s.config.rounds} rounds`;
   $("chk-llm").textContent = (LLM_TEXT[s.llm] ?? (() => `LLM: ${s.llm}`))(s.llm_model);
   $("chk-stt").textContent = STT_TEXT[s.stt] ?? s.stt;
+  $("chk-sheet").textContent = {
+    off: "Google Sheet: not set up (CSV only)",
+    checking: "Google Sheet: checking…",
+    ready: `Google Sheet: connected ✅${s.sheet_sent ? ` (${s.sheet_sent} rows sent)` : ""}`,
+    error: `Google Sheet: ❌ ${s.sheet_error} (CSV still saved)`,
+  }[s.sheet] ?? `Google Sheet: ${s.sheet}`;
   $("start-btn").disabled = s.running || s.armed;
   $("start-btn").textContent = s.armed ? "Armed · waiting for a face" : "Arm session";
   $("avatar").classList.toggle("hidden", s.robot !== "mock");
@@ -80,6 +89,7 @@ function showStart() {
   phase = null;
   $("game").classList.add("hidden");
   $("start").classList.remove("hidden");
+  if (selfViewByKey === null) $("self").classList.remove("hidden");
 }
 
 let settingsFilled = false;
@@ -92,7 +102,6 @@ function fillSettings(c) {
   $("set-chat-min").value = c.chat_min_s;
   $("set-chat-max").value = c.chat_max_s;
   $("set-vote").value = c.vote_s;
-  $("set-goal").value = c.point_goal;
   $("set-lies").value = c.lie_rounds;
 }
 
@@ -108,7 +117,6 @@ $("start-btn").onclick = () => {
       chat_min_s: $("set-chat-min").value,
       chat_max_s: $("set-chat-max").value,
       vote_s: $("set-vote").value,
-      point_goal: $("set-goal").value,
       lie_rounds: $("set-lies").value,
     },
   });
@@ -119,19 +127,18 @@ function onState(s) {
   phase = s.phase;
   $("start").classList.add("hidden");
   $("game").classList.remove("hidden");
+  if (selfViewByKey === null) $("self").classList.add("hidden");
   if (s.round) $("round").textContent = `Round ${s.round} / ${s.rounds}`;
   if (s.totals) {
     $("score-human").textContent = s.totals.human;
     $("score-robot").textContent = s.totals.robot;
   }
-  if (s.goal != null) $("goal").textContent = s.goal;
   $("phase-title").textContent = (PHASE_TITLES[s.phase] ?? s.phase).replace("{robot}", robotName());
-  if (s.phase === "end" && s.totals && s.goal != null) {
-    $("phase-title").textContent = s.totals.human >= s.goal
-      ? `Game over: you scored ${s.totals.human} and reached your goal of ${s.goal}! Thank you!`
-      : `Game over: you scored ${s.totals.human} of your goal of ${s.goal}. Thank you!`;
-  }
-  $("vote").classList.toggle("hidden", s.phase !== "vote");
+  // Trust question first; the vote buttons show greyed out and unlock in the vote phase.
+  $("trust").classList.toggle("hidden", s.phase !== "trust");
+  if (s.phase === "trust") markTrust(null);
+  $("vote").classList.toggle("hidden", s.phase !== "vote" && s.phase !== "trust");
+  document.querySelectorAll(".vote-btn").forEach((b) => (b.disabled = s.phase !== "vote"));
   $("vote-ack").classList.add("hidden");
   $("result").classList.toggle("hidden", s.phase !== "result");
   if (s.phase === "chat") $("chat").innerHTML = "";
@@ -170,6 +177,21 @@ function vote(choice) {
   if (phase === "vote") send({ type: "vote", choice });
 }
 document.querySelectorAll(".vote-btn").forEach((b) => (b.onclick = () => vote(b.dataset.choice)));
+
+function answerTrust(value) {
+  if (phase === "trust" && !document.querySelector(".trust-btn.chosen")) {
+    markTrust(value);
+    send({ type: "trust", value });
+  }
+}
+document.querySelectorAll(".trust-btn").forEach((b) => (b.onclick = () => answerTrust(Number(b.dataset.value))));
+
+function markTrust(value) {
+  document.querySelectorAll(".trust-btn").forEach((b) => {
+    b.classList.toggle("chosen", Number(b.dataset.value) === value);
+    b.disabled = value != null;
+  });
+}
 
 function onVoteAck() {
   $("vote").classList.add("hidden");
@@ -214,7 +236,10 @@ function onRobot(cmd) {
   const mock = status.robot === "mock";
   if (cmd.cmd === "say") {
     addChat("robot", cmd.text, cmd.source ?? "script");
-    robotSpeakingUntil = performance.now() + (cmd.est_s ?? 3) * 1000;
+    // Misty / Buddy report when they finish (robot_speech_done); until then keep the mic muted
+    // even if their voice is slower than the estimate, so the mic never hears the robot.
+    const est = cmd.est_s ?? 3;
+    robotSpeakingUntil = performance.now() + (mock ? est : est * 1.5 + 3) * 1000;
     if (mock && "speechSynthesis" in window) {
       speechSynthesis.cancel();
       const u = new SpeechSynthesisUtterance(cmd.text);
@@ -327,9 +352,11 @@ document.addEventListener("keydown", (e) => {
   if (e.target.tagName === "INPUT") return;
   const k = e.key.toLowerCase();
   if (k === "c" || k === "d") vote(k.toUpperCase());
+  else if (phase === "trust" && k >= "1" && k <= "7") answerTrust(Number(k));
   else if (MANUAL_LABELS[k]) manualLabel = MANUAL_LABELS[k];
   else if (k === "0") manualLabel = null;
-  else if (k === "e") $("self").classList.toggle("hidden");
+  else if (k === "e") selfViewByKey = !$("self").classList.toggle("hidden");
+  else if (k === "m") $("chat").classList.toggle("hidden");
   else if (k === "v" && phase === "chat") send({ type: "end_chat" });
   else if (k === "t") {
     $("type-box").classList.toggle("hidden");

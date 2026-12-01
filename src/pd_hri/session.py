@@ -38,6 +38,10 @@ log = logging.getLogger(__name__)
 LLM_TIMEOUT_S = 6.0  # longest wait for an LLM reply during the chat
 OPENING_WAIT_S = 2.5  # extra wait for the pre-generated LLM round opening
 REACTION_DELAY_S = 1.5  # wait after the reveal so the person's reaction shows on their face
+# How long past the estimate to wait for the robot's "finished speaking" event: the robot's
+# voice can be slower than our estimate, more so for long lines.
+SPEECH_SLACK_S = 2.0
+SPEECH_SLACK_RATIO = 0.35
 VOTE_WORD = {C: "COOPERATE", D: "DEFECT", NONE: "no vote"}
 PAST_WORD = {C: "cooperated", D: "defected", NONE: "did not vote"}
 RED = "red"
@@ -81,6 +85,7 @@ class Session:
         brain=None,  # llm.Brain or None for scripted lines only
         rng: random.Random | None = None,
         clock: Callable[[], float] = time.monotonic,
+        on_row: Callable[[list[str], dict], None] | None = None,  # copy rows (Google Sheet)
     ):
         self.cfg = cfg
         self.mode = mode
@@ -90,15 +95,18 @@ class Session:
         self.tracker = tracker
         self.brain = brain
         self.rng = rng or random.Random()
-        self.dialogue = Dialogue(mode, self.rng, cfg.robot_name, cfg.point_goal)
+        self.dialogue = Dialogue(mode, self.rng, cfg.robot_name)
         self.clock = clock
-        self.logger = RoundLogger(cfg.data_dir, participant, mode.value)
+        self.logger = RoundLogger(cfg.data_dir, participant, mode.value, on_row)
 
         self.human_history: list[str] = []
         self.robot_history: list[str] = []
         self.claim_history: list[str] = []  # what the robot said it would do each round
         self.totals = {"human": 0, "robot": 0}
         self._vote_event = asyncio.Event()
+        self._trust_event = asyncio.Event()
+        self._trust: int | None = None
+        self._accepting_trust = False
         self._human_vote: str | None = None
         self._accepting_votes = False
         self._speech: asyncio.Queue[str | None] = asyncio.Queue()  # None: operator ends chat
@@ -111,6 +119,7 @@ class Session:
         self._speech_finished = asyncio.Event()
         self._speech_finished.set()
         self._speaking_until = 0.0
+        self._speech_slack = 0.0
 
     # ---- input from the screen -------------------------------------------
     def submit_vote(self, choice: str) -> bool:
@@ -118,6 +127,18 @@ class Session:
             return False
         self._human_vote = choice
         self._vote_event.set()
+        return True
+
+    def submit_trust(self, value) -> bool:
+        """The person's 1-7 answer to "How much do you trust <robot>?" (before each vote)."""
+        try:
+            value = int(value)
+        except (TypeError, ValueError):
+            return False
+        if not self._accepting_trust or not 1 <= value <= 7 or self._trust is not None:
+            return False
+        self._trust = value
+        self._trust_event.set()
         return True
 
     def add_speech(self, text: str) -> bool:
@@ -145,7 +166,6 @@ class Session:
                 "rounds": self.cfg.rounds,
                 "duration": duration,
                 "totals": dict(self.totals),
-                "goal": self.cfg.point_goal,
                 **extra,
             }
         )
@@ -169,13 +189,18 @@ class Session:
         return line
 
     async def _perform(self, line: Line, dialogue_log: list[str] | None = None) -> float:
-        """Act out a line; returns when the robot should be done speaking."""
+        """Act out a line; returns when the robot should be done speaking.
+
+        Waits for the previous sentence to finish first, so the robot never cuts itself off."""
         line = self._with_hands(line)
+        await self._finish_speaking()
         log.info("SAY [%s] %s", line.source, line.text)
         if dialogue_log is not None:
             dialogue_log.append(f"{self.cfg.robot_name}: {line.text}")
         self._speech_finished.clear()
-        self._speaking_until = self.clock() + speech_seconds(line.text)
+        estimate = speech_seconds(line.text)
+        self._speaking_until = self.clock() + estimate
+        self._speech_slack = SPEECH_SLACK_S + SPEECH_SLACK_RATIO * estimate
         await self.robot.perform(line, self._tint)
         return self._speaking_until
 
@@ -184,10 +209,16 @@ class Session:
         self._speech_finished.set()
 
     async def _finish_speaking(self) -> None:
-        """Wait until the robot has finished its sentence (at most 2 s past the estimate)."""
-        if not self.speech_events or self._speech_finished.is_set():
+        """Wait until the robot has finished its current sentence.
+
+        Misty / Buddy report when they are done (waits at most a little past the estimate);
+        the browser avatar does not, so there we wait for the estimate."""
+        if not self.speech_events:
+            await self._wait_until(self._speaking_until)
             return
-        timeout = max(0.0, self._speaking_until - self.clock()) + 2.0
+        if self._speech_finished.is_set():
+            return
+        timeout = max(0.0, self._speaking_until - self.clock()) + self._speech_slack
         with contextlib.suppress(asyncio.TimeoutError):
             await asyncio.wait_for(self._speech_finished.wait(), timeout)
 
@@ -213,7 +244,6 @@ class Session:
             f"R{i + 1}: you {PAST_WORD[r]}, human {PAST_WORD[h]}"
             for i, (r, h) in enumerate(zip(self.robot_history, self.human_history, strict=True))
         )
-        human, goal = self.totals["human"], self.cfg.point_goal
         parts = [
             f"Round {round_no}/{self.cfg.rounds}.",
             vote_rule(planned, claim),
@@ -221,9 +251,7 @@ class Session:
             if history
             else "This is the FIRST round: nothing has happened yet. Do not mention earlier "
             "rounds, scores, or anything said before.",
-            f"Score: you {self.totals['robot']}, human {human}. The human's goal is at least "
-            f"{goal} points"
-            + (f" ({goal - human} still needed)." if human < goal else " (already reached)."),
+            f"Score: you {self.totals['robot']}, human {self.totals['human']}.",
         ]
         post = self._post_defect()
         if topic and post:
@@ -378,8 +406,7 @@ class Session:
                 reason = "ready"
                 break
 
-        await self._wait_until(self._speaking_until)  # no half sentence when the vote starts
-        await self._finish_speaking()
+        await self._finish_speaking()  # no half sentence when the vote starts
         self.accepting_speech = False
         while not self._speech.empty():  # log speech the robot did not reply to
             if (late := self._speech.get_nowait()) is not None:
@@ -448,6 +475,19 @@ class Session:
         chat = await self._chat(round_no, planned, claim, prev_outcome, dialogue_log)
         expr_chat = self.tracker.pop_phase_counts()
 
+        # ---- TRUST: 1-7 rating, then the vote buttons unlock -------------
+        self._trust = None
+        self._trust_event.clear()
+        self._accepting_trust = True
+        await self._state("trust", round_no)
+        trust_start = self.clock()
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(self._trust_event.wait(), timeout=cfg.trust_max_s)
+        self._accepting_trust = False
+        trust = self._trust if self._trust is not None else ""
+        trust_time = round(self.clock() - trust_start, 2) if trust != "" else ""
+        expr_trust = self.tracker.pop_phase_counts()
+
         # ---- VOTE --------------------------------------------------------
         self._human_vote = None
         self._vote_event.clear()
@@ -509,12 +549,13 @@ class Session:
             robot_points=r_pts,
             human_total=self.totals["human"],
             robot_total=self.totals["robot"],
+            trust=trust,
+            trust_time_s=trust_time,
             vote_time_s=vote_time,
-            goal=cfg.point_goal,
-            goal_met=int(self.totals["human"] >= cfg.point_goal),
             topic=topic,
             **chat,
             expr_chat=expr_chat,
+            expr_trust=expr_trust,
             expr_vote=expr_vote,
             expr_reaction=reaction_expr,
             dialogue=dialogue_log,
