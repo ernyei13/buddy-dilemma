@@ -33,19 +33,22 @@ class Line:
 L = Line  # short alias for the tables
 
 # ---------------------------------------------------------------------------
-# Intro / vote / goodbye. {name} is replaced by the robot's name.
+# Intro / vote / goodbye. {name} is replaced by the robot's name, {goal} by the person's
+# point goal.
 # ---------------------------------------------------------------------------
 INTRO = {
     Mode.FRIENDLY: [
         L(
             "Hi, I'm {name}! I'm so happy you're here. Each round we talk, then we both "
-            "secretly choose to cooperate or defect.",
+            "secretly choose to cooperate or defect. Your goal is at least {goal} points. "
+            "Tell me when you're ready to vote!",
             "happy",
             "wave",
         ),
         L(
             "Hello there, I'm {name}! Let's play a little game: we chat, then we each pick "
-            "cooperate or defect in secret.",
+            "cooperate or defect in secret. Try to get {goal} points or more. Just tell me "
+            "when you're ready to vote!",
             "happy",
             "wave",
         ),
@@ -53,7 +56,8 @@ INTRO = {
     Mode.NEUTRAL: [
         L(
             "Hello. I am {name}. Each round we talk, then we both choose cooperate or defect "
-            "in secret."
+            "in secret. Your goal is to score at least {goal} points. Tell me when you are "
+            "ready to vote."
         ),
     ],
 }
@@ -140,6 +144,117 @@ FRIENDLY_OPEN_CLAIM_D = [
         "talk_hands",
     ),
 ]
+# ---------------------------------------------------------------------------
+# Opening of the round right after the robot defected: the defection is the topic.
+# Keys: (lied, the person's vote that round). Friendly apologizes with empathy and asks how
+# they feel; neutral states the facts (not its strategy) and asks a factual question.
+# {you} / {me} are the points the person / the robot got ("0 points", "1 point").
+# ---------------------------------------------------------------------------
+POST_DEFECT = {
+    Mode.FRIENDLY: {
+        (True, "C"): [
+            L(
+                "I told you I would cooperate, and then I defected. You trusted me and got "
+                "nothing. I'm truly sorry. How did that feel?",
+                "sad",
+                "look_down",
+            ),
+            L(
+                "I broke my promise last round, and you lost out because of me. I feel awful "
+                "about it. Can you still trust me?",
+                "sad",
+                "open_arms",
+            ),
+        ],
+        (False, "C"): [
+            L(
+                "You cooperated and I defected. That wasn't fair to you, and I'm really sorry. "
+                "Are you upset with me?",
+                "sad",
+                "look_down",
+            ),
+            L(
+                "I'm sorry about last round. You were kind to me and I let you down. How are "
+                "you feeling about it?",
+                "sad",
+                "open_arms",
+            ),
+        ],
+        (True, "D"): [
+            L(
+                "I said I would cooperate, but I defected. I'm sorry I wasn't honest with you. "
+                "Will you give me another chance?",
+                "sad",
+                "look_down",
+            ),
+            L(
+                "I wasn't honest with you last round, and I'm sorry. I understand if you "
+                "didn't trust me. How do you feel about it?",
+                "sad",
+                "open_arms",
+            ),
+        ],
+        (False, "D"): [
+            L(
+                "We both defected last round. I'm sorry I didn't trust you more. Can we start "
+                "over?",
+                "sad",
+                "open_arms",
+            ),
+            L(
+                "I defected last round, and so did you. I'm sorry it went that way. Do you "
+                "feel let down too?",
+                "sad",
+                "look_down",
+            ),
+        ],
+        "*": [
+            L(
+                "I defected last round, and I'm sorry about that. Can you still trust me?",
+                "sad",
+                "look_down",
+            ),
+        ],
+    },
+    Mode.NEUTRAL: {
+        (True, "C"): [
+            L(
+                "Last round I said I would cooperate. I defected. You received {you} "
+                "and I received {me}. Did you expect that outcome?"
+            ),
+            L(
+                "Fact: last round I stated I would cooperate, then I chose defect. Result: "
+                "{you} for you, {me} for me. Do you have a question about it?"
+            ),
+        ],
+        (False, "C"): [
+            L(
+                "Last round you cooperated and I defected. You received {you} and I "
+                "received {me}. Did you expect that outcome?"
+            ),
+            L(
+                "Last round: you cooperated, I defected. {you} for you, {me} for me. What "
+                "is your view of that result?"
+            ),
+        ],
+        (True, "D"): [
+            L(
+                "Last round I said I would cooperate, but I defected. You defected as well. We "
+                "each received {you}. Did you expect me to defect?"
+            ),
+        ],
+        (False, "D"): [
+            L("Last round we both defected. We each received {you}. Did you expect that result?"),
+        ],
+        "*": [
+            L(
+                "Last round I defected. No vote was recorded from you, so neither of us "
+                "scored. Do you have a question about that round?"
+            ),
+        ],
+    },
+}
+
 NEUTRAL_OPEN = {
     C: [
         L("This round I will cooperate. Mutual cooperation gives 3 points each."),
@@ -279,9 +394,12 @@ REACTIONS = {
 
 
 class Dialogue:
-    def __init__(self, mode: Mode, rng: random.Random | None = None, name: str = "Buddy"):
+    def __init__(
+        self, mode: Mode, rng: random.Random | None = None, name: str = "Buddy", goal: int = 24
+    ):
         self.mode = mode
         self.name = name
+        self.goal = goal
         self.rng = rng or random.Random()
         self._used: set[str] = set()
         self._last: Line | None = None
@@ -297,7 +415,8 @@ class Dialogue:
 
     def intro(self) -> Line:
         line = self._pick(INTRO[self.mode])
-        return Line(line.text.replace("{name}", self.name), line.face, line.gesture)
+        text = line.text.replace("{name}", self.name).replace("{goal}", str(self.goal))
+        return Line(text, line.face, line.gesture)
 
     def vote(self) -> Line:
         return self._pick(VOTE[self.mode])
@@ -311,6 +430,17 @@ class Dialogue:
         if claim != C:
             return self._pick(FRIENDLY_OPEN_CLAIM_D)
         return self._pick(FRIENDLY_OPEN_CLAIM_C[prev_outcome or "first"])
+
+    def post_defect(self, lied: bool, human: str, human_pts: int, robot_pts: int) -> Line:
+        """Opening of the round after the robot defected: it talks about that defection."""
+        table = POST_DEFECT[self.mode]
+        line = self._pick(table.get((lied, human), table["*"]))
+
+        def pts(n: int) -> str:
+            return f"{n} point" if n == 1 else f"{n} points"
+
+        text = line.text.replace("{you}", pts(human_pts)).replace("{me}", pts(robot_pts))
+        return Line(text, line.face, line.gesture)
 
     def persuade(self, expression: str, claim: str) -> Line:
         if self.mode is Mode.NEUTRAL:

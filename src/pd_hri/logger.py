@@ -23,6 +23,12 @@ FIELDS = [
     "human_total",
     "robot_total",
     "vote_time_s",
+    "chat_s",  # how long the chat lasted (it adapts to the conversation)
+    "human_turns",  # how many times the person spoke in the chat
+    "chat_end",  # why the chat ended: ready / silence / max / operator
+    "topic",  # post_defect or post_defect_lie: the chat opened on the robot's defection
+    "goal",  # the person's point goal
+    "goal_met",  # 1 once the person's total reached the goal
     "expr_chat",  # JSON label counts during the chat
     "expr_vote",  # JSON label counts during voting
     "expr_reaction",  # dominant label right after the reveal

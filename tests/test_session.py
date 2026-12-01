@@ -2,6 +2,8 @@ import asyncio
 import csv
 import random
 
+import pytest
+
 from pd_hri.config import Config
 from pd_hri.expression import ExpressionTracker
 from pd_hri.game import C, D, Mode
@@ -25,18 +27,24 @@ class RecordingRobot(Robot):
         self.calls.append(("led", color))
 
 
+@pytest.fixture(autouse=True)
+def quick_speech(monkeypatch):
+    """Robot lines take 10 ms here (tests can set their own)."""
+    monkeypatch.setattr("pd_hri.session.speech_seconds", lambda _: 0.01)
+
+
 def fast_config(tmp_path, rounds=3, **kw):
-    return Config(
-        rounds=rounds,
-        first_chat_s=0.05,
-        chat_s=0.05,
+    timing = dict(
+        first_chat_min_s=0.05,
+        first_chat_max_s=0.3,
+        chat_min_s=0.05,
+        chat_max_s=0.3,
+        silence_nudge_s=0.02,
         vote_s=0.2,
         result_s=0.01,
-        chat_beats=(0.0, 0.02),
         min_turn_s=0.0,
-        data_dir=tmp_path,
-        **kw,
     )
+    return Config(rounds=rounds, data_dir=tmp_path, **(timing | kw))
 
 
 def run_session(tmp_path, mode, human_votes, **cfg_kw):
@@ -98,23 +106,16 @@ def test_no_red_eyes_when_lying_or_defecting(tmp_path):
     assert not [c for c in robot.calls if c[0] == "face" and c[2] == "red"]
 
 
-def test_first_round_chat_is_longer(tmp_path):
-    from pd_hri.session import Session
-
-    cfg = fast_config(tmp_path, rounds=2)
-    cfg.first_chat_s, cfg.chat_s = 0.3, 0.05
-    durations = []
-
-    async def broadcast(msg):
-        if msg.get("phase") == "chat":
-            durations.append(msg["duration"])
-
-    async def main():
-        s = Session(cfg, Mode.NEUTRAL, "P", RecordingRobot(), broadcast, ExpressionTracker())
-        await s.run()
-
-    asyncio.run(main())
-    assert durations == [0.3, 0.05]
+def test_first_round_has_its_own_chat_limits(tmp_path):
+    # nobody answers: each chat ends on silence, but not before its minimum
+    _, _, states, rows = run_session(
+        tmp_path, Mode.NEUTRAL, [C, C], first_chat_min_s=0.4, first_chat_max_s=2.0
+    )
+    assert [r["chat_end"] for r in rows] == ["silence", "silence"]
+    assert 0.4 <= float(rows[0]["chat_s"]) < 1.0
+    assert float(rows[1]["chat_s"]) < 0.3
+    chat = next(m for m in states if m.get("phase") == "chat")
+    assert chat["duration"] == 0 and chat["goal"] == 24  # no countdown; goal on screen
 
 
 def test_neutral_mode_has_no_emotions_or_gestures(tmp_path):
@@ -126,26 +127,154 @@ def test_neutral_mode_has_no_emotions_or_gestures(tmp_path):
 
 class FakeBrain:
     def __init__(self):
-        self.contexts, self.heard, self.noted = [], [], []
+        self.contexts, self.heard, self.noted, self.topics = [], [], [], []
 
     def note_robot_line(self, text):
         self.noted.append(text)
 
-    async def reply(self, context, human_text, face=None, **kw):
+    async def reply(self, context, human_text, face=None, topic=False, **kw):
         from pd_hri.dialogue import Line
 
         self.contexts.append(context)
         self.heard.append(human_text)
+        self.topics.append(topic)
         return Line(f"reply to {human_text}", "happy", "nod")
 
 
-def test_interactive_chat_replies_to_speech(tmp_path, monkeypatch):
-    monkeypatch.setattr("pd_hri.session.speech_seconds", lambda _: 0.01)
+def test_wants_to_vote():
+    from pd_hri.session import wants_to_vote
+
+    for text in [
+        "I'll cooperate.",
+        "Okay, I will defect this time",
+        "I'm ready",
+        "Let's vote!",
+        "I've decided.",
+        "Fine, deal.",
+        "I’m gonna cooperate",
+    ]:
+        assert wants_to_vote(text), text
+    for text in [
+        "Will you cooperate?",
+        "I'm not ready yet",
+        "Why should I trust you?",
+        "No deal.",
+        "I don't know what to do",
+        "Not yet, I'm thinking",
+    ]:
+        assert not wants_to_vote(text), text
+
+
+def run_chat(tmp_path, say_at=(), end_chat_at=None, brain=None, **cfg_kw):
+    """One round; the person says each (seconds, text) in say_at. Returns (rows, brain)."""
+    from pd_hri.session import Session
+
+    timing = dict(first_chat_min_s=0.3, first_chat_max_s=2.0, silence_nudge_s=10.0)
+    cfg = fast_config(tmp_path, rounds=1, **(timing | cfg_kw))
+    brain = brain or FakeBrain()
+    holder = {}
+
+    async def broadcast(msg):
+        if msg.get("phase") == "chat":
+            loop = asyncio.get_running_loop()
+            for t, text in say_at:
+                loop.call_later(t, holder["s"].add_speech, text)
+            if end_chat_at is not None:
+                loop.call_later(end_chat_at, holder["s"].end_chat)
+
+    async def main():
+        s = Session(
+            cfg, Mode.FRIENDLY, "P", RecordingRobot(), broadcast, ExpressionTracker(), brain
+        )
+        holder["s"] = s
+        await asyncio.wait_for(s.run(), timeout=5)
+        return s
+
+    s = asyncio.run(main())
+    return list(csv.DictReader(s.logger.path.open())), brain
+
+
+def test_chat_ends_at_the_minimum_when_the_person_decided_early(tmp_path):
+    rows, brain = run_chat(tmp_path, say_at=[(0.05, "I'll cooperate")])
+    assert rows[0]["chat_end"] == "ready"
+    assert 0.3 <= float(rows[0]["chat_s"]) < 0.6  # waited for the minimum, then voted
+    assert brain.heard == ["I'll cooperate"]
+
+
+def test_chat_ends_right_after_the_reply_when_decided_past_the_minimum(tmp_path):
+    rows, brain = run_chat(
+        tmp_path, say_at=[(0.25, "hmm, why?"), (0.4, "ok let's vote")], first_chat_min_s=0.2
+    )
+    assert rows[0]["chat_end"] == "ready" and float(rows[0]["chat_s"]) < 0.7
+    assert "chat can end soon" in brain.contexts[-2]
+    assert "vote starts right after this reply" in brain.contexts[-1]
+    assert brain.heard[-1] == "ok let's vote"  # its reply was the last chat line
+
+
+def test_chat_ends_on_silence_after_the_nudges(tmp_path):
+    rows, brain = run_chat(tmp_path, silence_nudge_s=0.05)
+    assert rows[0]["chat_end"] == "silence" and float(rows[0]["chat_s"]) < 1.0
+    assert brain.heard[-2:] == [None, None]  # two unanswered nudges
+
+
+def test_chat_ends_at_the_maximum_and_on_operator_request(tmp_path):
+    rows, _ = run_chat(tmp_path / "max", say_at=[(0.05, "tell me more")], first_chat_max_s=0.5)
+    assert rows[0]["chat_end"] == "max" and 0.4 <= float(rows[0]["chat_s"]) < 0.8
+    rows, _ = run_chat(tmp_path / "op", end_chat_at=0.1)
+    assert rows[0]["chat_end"] == "operator" and float(rows[0]["chat_s"]) < 0.3
+
+
+@pytest.mark.parametrize("mode", list(Mode))
+def test_round_after_a_robot_defection_opens_on_that_defection(tmp_path, mode):
+    # round 2: the robot says it cooperates but defects (lie) while the person cooperates
+    _, robot, _, rows = run_session(tmp_path, mode, [C, C, C])
+    assert [r["topic"] for r in rows] == ["", "", "post_defect_lie"]
+    opening = rows[2]["dialogue"].split(" | ")[0].lower()
+    if mode is Mode.FRIENDLY:
+        assert "sorry" in opening or "awful" in opening
+    else:
+        assert "defected" in opening and "0 points" in opening and "5 points" in opening
+
+
+def test_llm_stays_on_the_defection_topic_for_a_few_replies(tmp_path):
+    from pd_hri.session import Session
+
+    cfg = fast_config(tmp_path, rounds=3, robot="misty", chat_min_s=0.2, chat_max_s=1.0)
+    brain = FakeBrain()
+    votes = iter([C, C, C])
+    holder = {}
+
+    async def broadcast(msg):
+        if msg.get("phase") == "vote":
+            asyncio.get_running_loop().call_soon(holder["s"].submit_vote, next(votes))
+
+    async def main():
+        s = Session(cfg, Mode.NEUTRAL, "P", RecordingRobot(), broadcast, ExpressionTracker(), brain)
+        holder["s"] = s
+        await s.run()
+        return s
+
+    s = asyncio.run(main())
+    rows = list(csv.DictReader(s.logger.path.open()))
+    # no pre-generated LLM opening for round 3: it opens with the fixed defection line
+    assert not any("Round 3/3" in c and "NEW ROUND" in c for c in brain.contexts)
+    assert rows[2]["dialogue"].startswith("Misty: Last round") or rows[2]["dialogue"].startswith(
+        "Misty: Fact"
+    )
+    round3 = [(c, t) for c, t in zip(brain.contexts, brain.topics, strict=True) if "Round 3/3" in c]
+    assert [t for _, t in round3[:3]] == [True, True, False]
+    assert "TOPIC" in round3[0][0]
+    assert "even though you had said you would cooperate" in round3[0][0]
+    assert "TOPIC" not in round3[2][0]
+
+
+def test_interactive_chat_replies_to_speech(tmp_path):
     from pd_hri.session import Session
 
     cfg = Config(
         rounds=1,
-        first_chat_s=0.6,
+        first_chat_min_s=0.1,
+        first_chat_max_s=0.6,
         vote_s=0.05,
         result_s=0.01,
         silence_nudge_s=10.0,
@@ -176,11 +305,14 @@ def test_interactive_chat_replies_to_speech(tmp_path, monkeypatch):
     assert "facial expression right now: doubtful" in brain.contexts[0]
     assert "Human: will you cooperate?" in rows[0]["dialogue"]
     assert "Misty: reply to will you cooperate?" in rows[0]["dialogue"]
+    assert "24 points" in rows[0]["dialogue"]  # the intro gives the person's goal
+    assert "goal is at least 24 points (24 still needed)" in brain.contexts[0]
+    assert rows[0]["chat_end"] == "max" and rows[0]["human_turns"] == "1"
+    assert rows[0]["goal"] == "24" and rows[0]["goal_met"] == "0"
     assert s.add_speech("too late") is False  # speech is ignored outside the chat
 
 
-def test_later_rounds_open_with_a_pregenerated_llm_line(tmp_path, monkeypatch):
-    monkeypatch.setattr("pd_hri.session.speech_seconds", lambda _: 0.01)
+def test_later_rounds_open_with_a_pregenerated_llm_line(tmp_path):
     from pd_hri.session import Session
 
     cfg = fast_config(tmp_path, rounds=2, robot="misty")
@@ -196,8 +328,8 @@ def test_later_rounds_open_with_a_pregenerated_llm_line(tmp_path, monkeypatch):
 
     s = asyncio.run(main())
     rows = list(csv.DictReader(s.logger.path.open()))
-    assert "A NEW ROUND IS STARTING" in brain.contexts[0]
-    assert "Round 2/2" in brain.contexts[0]
+    opening = next(c for c in brain.contexts if "A NEW ROUND IS STARTING" in c)
+    assert "Round 2/2" in opening
     assert rows[1]["dialogue"].startswith("Misty: reply to None")  # LLM line opens round 2
 
 
@@ -269,7 +401,7 @@ def test_stalled_reply_is_cancelled_before_vote(tmp_path, monkeypatch):
 
         async def main(mode=mode):
             cfg = fast_config(tmp_path, rounds=1)
-            cfg.first_chat_s = 0.45
+            cfg.first_chat_max_s = 0.45
             cfg.silence_nudge_s = 0
             cfg.min_turn_s = 0.05
             brain, robot = StalledBrain(), RecordingRobot()

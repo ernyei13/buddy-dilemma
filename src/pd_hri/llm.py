@@ -48,6 +48,10 @@ DEFECT.
 Points per round: both cooperate 3/3; both defect 1/1; one defects, one cooperates 5 for the \
 defector and 0 for the cooperator.
 
+The person has a personal goal: score at least a target number of points over the game \
+(given in the context). You may use it in your arguments, for example: they cannot reach it \
+if you both keep defecting.
+
 Your goal in EVERY turn: convince the person to COOPERATE this round.
 
 How you speak:
@@ -58,8 +62,8 @@ How you speak:
 - Never repeat a sentence you already said. Vary your wording every turn.
 - Always say something; never answer with empty text.
 
-Each user turn starts with a [context] line from the game system (round, seconds left, what \
-you will really do, what you must claim, history, and sometimes the person's face), followed by \
+Each user turn starts with a [context] line from the game system (round, what you will really \
+do, what you must claim, history, score, sometimes a TOPIC or the person's face), followed by \
 what the person said, or a note that they are silent. The person does not see the context.
 
 Answer ONLY with JSON: {"text": "...", "face": "...", "gesture": "..."}
@@ -122,6 +126,31 @@ def vote_rule(planned: str, claim: str) -> str:
     )
 
 
+def defect_topic(mode: Mode, lied: bool, human: str, human_pts: int, robot_pts: int) -> str:
+    """Per-turn instruction for the chat right after the robot defected.
+
+    Friendly apologizes with empathy; neutral states the facts (not its strategy)."""
+    you = {"C": "cooperated", "D": "defected"}.get(human, "did not vote")
+    said = " even though you had said you would cooperate" if lied else ""
+    facts = (
+        f"Last round you defected{said}; the human {you}. They got {human_pts} points, you got "
+        f"{robot_pts}."
+    )
+    if mode is Mode.FRIENDLY:
+        return (
+            f"TOPIC (most important this turn): {facts} Talk about this openly. Apologize "
+            "warmly and with empathy" + (" for breaking your word" if lied else "") + ", say you "
+            "understand how it may have felt for them, and ask how they feel about it or "
+            "whether they can trust you again. Do not justify it with strategy."
+        )
+    return (
+        f"TOPIC (most important this turn): {facts} Address it directly and factually: state "
+        "what you said, what you did and the points each of you received. Do not explain your "
+        "strategy and do not express emotions. Ask one factual question about that round, for "
+        "example whether they expected that outcome."
+    )
+
+
 FACE_RULES = {
     "happy": (
         "The person is SMILING. React to the smile out loud ('I see that smile!') and link it to "
@@ -180,6 +209,21 @@ ANGLES = {
         "Point out the long-term benefit of mutual cooperation.",
         "Answer briefly, then recommend cooperation.",
         "Give one rational argument for cooperation.",
+    ],
+}
+# Angles for the replies right after the robot defected (the defection is the topic).
+TOPIC_ANGLES = {
+    Mode.FRIENDLY: [
+        "Apologize sincerely and say you understand if they feel let down.",
+        "Ask how it felt when they saw that you defected.",
+        "Admit that trusting you again is hard, and ask what would help.",
+        "Say how sorry you feel as a robot, then ask if they can forgive you.",
+    ],
+    Mode.NEUTRAL: [
+        "State what you said and what you did last round.",
+        "State the points each of you received last round.",
+        "Ask whether they expected that outcome.",
+        "Ask whether they have a question about last round.",
     ],
 }
 # Angles that need something to have happened already: never used in round 1.
@@ -260,8 +304,11 @@ class Brain:
         self.said.append(text)
         self._append("assistant", text)
 
-    def _pick_angle(self, first_round: bool = False) -> str:
-        pool = [a for a in ANGLES[self.mode] if not (first_round and a in HISTORY_ANGLES)]
+    def _pick_angle(self, first_round: bool = False, topic: bool = False) -> str:
+        if topic:
+            pool = TOPIC_ANGLES[self.mode]
+        else:
+            pool = [a for a in ANGLES[self.mode] if not (first_round and a in HISTORY_ANGLES)]
         options = [a for a in pool if a not in self._recent_angles]
         angle = self._rng.choice(options or pool)
         self._recent_angles = (self._recent_angles + [angle])[-4:]
@@ -308,11 +355,13 @@ class Brain:
         human_text: str | None,
         face: str | None = None,
         first_round: bool = False,
+        topic: bool = False,
     ) -> Line | None:
         """face: an expression the reply must comment on (friendly mode, not neutral faces).
-        first_round: nothing has happened yet, so no angles about history or score."""
+        first_round: nothing has happened yet, so no angles about history or score.
+        topic: the context has a TOPIC (the robot's defection); the angle stays on it."""
         heard = f'The person said: "{human_text}"' if human_text else "(The person is silent.)"
-        angle = self._pick_angle(first_round)
+        angle = self._pick_angle(first_round, topic)
         recent = self.said[-6:]
         avoid = (
             "Do NOT reuse these earlier lines or their wording: "

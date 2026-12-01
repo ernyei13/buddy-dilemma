@@ -64,7 +64,7 @@ function onStatus(s) {
     ? `Robot: Misty at ${s.misty_ip} — ${s.robots_connected ? "connected ✅" : "NOT reachable ❌"}`
     : s.robot === "buddy"
     ? `Robot: Buddy — ${s.robots_connected ? "connected ✅" : "NOT connected ❌"}`
-    : `Robot: mock avatar on this screen · ${s.config.rounds} rounds, ${s.config.chat_s}s chat`;
+    : `Robot: mock avatar on this screen · ${s.config.rounds} rounds, goal ${s.config.point_goal}`;
   $("chk-llm").textContent = (LLM_TEXT[s.llm] ?? (() => `LLM: ${s.llm}`))(s.llm_model);
   $("chk-stt").textContent = STT_TEXT[s.stt] ?? s.stt;
   $("start-btn").disabled = s.running || s.armed;
@@ -87,9 +87,12 @@ let mediaStarted = false;
 function fillSettings(c) {
   settingsFilled = true;
   $("set-rounds").value = c.rounds;
-  $("set-first").value = c.first_chat_s;
-  $("set-chat").value = c.chat_s;
+  $("set-first-min").value = c.first_chat_min_s;
+  $("set-first-max").value = c.first_chat_max_s;
+  $("set-chat-min").value = c.chat_min_s;
+  $("set-chat-max").value = c.chat_max_s;
   $("set-vote").value = c.vote_s;
+  $("set-goal").value = c.point_goal;
   $("set-lies").value = c.lie_rounds;
 }
 
@@ -100,9 +103,12 @@ $("start-btn").onclick = () => {
     participant: $("participant").value.trim(),
     settings: {
       rounds: $("set-rounds").value,
-      first_chat_s: $("set-first").value,
-      chat_s: $("set-chat").value,
+      first_chat_min_s: $("set-first-min").value,
+      first_chat_max_s: $("set-first-max").value,
+      chat_min_s: $("set-chat-min").value,
+      chat_max_s: $("set-chat-max").value,
       vote_s: $("set-vote").value,
+      point_goal: $("set-goal").value,
       lie_rounds: $("set-lies").value,
     },
   });
@@ -118,7 +124,13 @@ function onState(s) {
     $("score-human").textContent = s.totals.human;
     $("score-robot").textContent = s.totals.robot;
   }
+  if (s.goal != null) $("goal").textContent = s.goal;
   $("phase-title").textContent = (PHASE_TITLES[s.phase] ?? s.phase).replace("{robot}", robotName());
+  if (s.phase === "end" && s.totals && s.goal != null) {
+    $("phase-title").textContent = s.totals.human >= s.goal
+      ? `Game over: you scored ${s.totals.human} and reached your goal of ${s.goal}! Thank you!`
+      : `Game over: you scored ${s.totals.human} of your goal of ${s.goal}. Thank you!`;
+  }
   $("vote").classList.toggle("hidden", s.phase !== "vote");
   $("vote-ack").classList.add("hidden");
   $("result").classList.toggle("hidden", s.phase !== "result");
@@ -130,7 +142,7 @@ function onState(s) {
     $("pts-human").textContent = `+${s.points.human}`;
     $("pts-robot").textContent = `+${s.points.robot}`;
   }
-  const showTimer = s.phase === "chat" || s.phase === "vote";
+  const showTimer = s.phase === "vote"; // the chat is open-ended: no countdown
   $("timer").classList.toggle("hidden", !showTimer);
   startTimer(showTimer ? s.duration : 0);
 }
@@ -318,6 +330,7 @@ document.addEventListener("keydown", (e) => {
   else if (MANUAL_LABELS[k]) manualLabel = MANUAL_LABELS[k];
   else if (k === "0") manualLabel = null;
   else if (k === "e") $("self").classList.toggle("hidden");
+  else if (k === "v" && phase === "chat") send({ type: "end_chat" });
   else if (k === "t") {
     $("type-box").classList.toggle("hidden");
     if (!$("type-box").classList.contains("hidden")) { e.preventDefault(); $("type-input").focus(); }

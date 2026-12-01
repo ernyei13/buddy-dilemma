@@ -79,6 +79,7 @@ header {
   font-size: 22px;
 }
 .scores { display: flex; gap: 24px; }
+.scores .goal { opacity: 0.6; font-size: 0.75em; }
 main {
   flex: 1;
   min-height: 0;

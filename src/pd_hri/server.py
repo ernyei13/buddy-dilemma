@@ -148,8 +148,11 @@ def create_app(cfg: Config | None = None) -> FastAPI:
             "modes": [m.value for m in Mode],
             "config": {
                 "rounds": cfg.rounds,
-                "first_chat_s": cfg.first_chat_s,
-                "chat_s": cfg.chat_s,
+                "first_chat_min_s": cfg.first_chat_min_s,
+                "first_chat_max_s": cfg.first_chat_max_s,
+                "chat_min_s": cfg.chat_min_s,
+                "chat_max_s": cfg.chat_max_s,
+                "point_goal": cfg.point_goal,
                 "vote_s": cfg.vote_s,
                 "lie_rounds": ",".join(str(r) for r in cfg.lie_rounds),
             },
@@ -173,8 +176,11 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         return dataclasses.replace(
             cfg,
             rounds=rounds,
-            first_chat_s=num("first_chat_s", cfg.first_chat_s, 5, 600),
-            chat_s=num("chat_s", cfg.chat_s, 5, 600),
+            first_chat_min_s=num("first_chat_min_s", cfg.first_chat_min_s, 5, 600),
+            first_chat_max_s=num("first_chat_max_s", cfg.first_chat_max_s, 5, 600),
+            chat_min_s=num("chat_min_s", cfg.chat_min_s, 5, 600),
+            chat_max_s=num("chat_max_s", cfg.chat_max_s, 5, 600),
+            point_goal=int(num("point_goal", cfg.point_goal, 0, 1000)),
             vote_s=num("vote_s", cfg.vote_s, 3, 120),
             lie_rounds=parse_rounds(lies, rounds) if lies is not None else cfg.lie_rounds,
         )
@@ -289,6 +295,8 @@ def create_app(cfg: Config | None = None) -> FastAPI:
                     spawn(handle_speech(audio=msg.get("pcm16", "")))
                 elif kind == "text":
                     spawn(handle_speech(text=str(msg.get("text", ""))))
+                elif kind == "end_chat" and state["session"]:
+                    state["session"].end_chat()  # operator: go to the vote now (key V)
                 elif kind == "abort" and state["task"]:
                     state["task"].cancel()
         except WebSocketDisconnect:

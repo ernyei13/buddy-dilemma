@@ -34,7 +34,7 @@ def test_claims_lie_only_in_lie_rounds():
 def test_default_game_has_three_lies_in_eight_rounds():
     cfg = Config()
     assert cfg.rounds == 8 and len(cfg.lie_rounds) == 3
-    assert cfg.chat_seconds(1) == 60 and cfg.chat_seconds(2) == 20
+    assert cfg.chat_limits(1) == (30, 120) and cfg.chat_limits(2) == (15, 60)
 
 
 def test_modes():

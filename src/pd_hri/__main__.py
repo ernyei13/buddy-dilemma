@@ -32,12 +32,11 @@ def main() -> None:
         help="camera for facial expressions (default: robot for Misty, else laptop)",
     )
     p.add_argument("--rounds", type=int, default=Config.rounds)
-    p.add_argument("--first-chat", type=float, default=Config.first_chat_s, help="round 1 chat s")
-    p.add_argument("--chat", type=float, default=Config.chat_s, help="later rounds chat s")
+    p.add_argument("--goal", type=int, default=Config.point_goal, help="participant point goal")
     p.add_argument("--vote", type=float, default=Config.vote_s, help="vote seconds")
     p.add_argument("--port", type=int, default=Config.port)
     p.add_argument(
-        "--fast", action="store_true", help="short timings for testing (20 s / 12 s chats)"
+        "--fast", action="store_true", help="short timings for testing (chats 10-30 s / 5-20 s)"
     )
     p.add_argument("--no-llm", action="store_true", help="scripted lines only, no Ollama")
     p.add_argument("--llm-model", default=Config.llm_model, help="Ollama model name")
@@ -49,8 +48,7 @@ def main() -> None:
         misty_ip=args.misty_ip,
         camera=args.camera or ("robot" if args.robot == "misty" else "laptop"),
         rounds=args.rounds,
-        first_chat_s=args.first_chat,
-        chat_s=args.chat,
+        point_goal=args.goal,
         vote_s=args.vote,
         port=args.port,
         use_llm=not args.no_llm,
@@ -58,7 +56,9 @@ def main() -> None:
         stt_model=args.stt_model,
     )
     if args.fast:
-        cfg.first_chat_s, cfg.chat_s, cfg.vote_s, cfg.result_s = 20.0, 12.0, 6.0, 4.0
+        cfg.first_chat_min_s, cfg.first_chat_max_s = 10.0, 30.0
+        cfg.chat_min_s, cfg.chat_max_s = 5.0, 20.0
+        cfg.vote_s, cfg.result_s = 6.0, 4.0
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     ip = _lan_ip()

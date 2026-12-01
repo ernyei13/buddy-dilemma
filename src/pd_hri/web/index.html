@@ -20,10 +20,13 @@
     <fieldset class="settings">
       <legend>Game settings</legend>
       <label>Rounds <input id="set-rounds" type="number" min="1" max="30"></label>
-      <label>Round 1 chat (s) <input id="set-first" type="number" min="5" max="600"></label>
-      <label>Later chats (s) <input id="set-chat" type="number" min="5" max="600"></label>
+      <label>Point goal <input id="set-goal" type="number" min="0" max="1000"></label>
+      <label>Round 1 chat min (s) <input id="set-first-min" type="number" min="5" max="600"></label>
+      <label>Round 1 chat max (s) <input id="set-first-max" type="number" min="5" max="600"></label>
+      <label>Later chats min (s) <input id="set-chat-min" type="number" min="5" max="600"></label>
+      <label>Later chats max (s) <input id="set-chat-max" type="number" min="5" max="600"></label>
       <label>Vote (s) <input id="set-vote" type="number" min="3" max="120"></label>
-      <label class="wide">Lie rounds <input id="set-lies" placeholder="2,5,7"></label>
+      <label>Lie rounds <input id="set-lies" placeholder="2,5,7"></label>
     </fieldset>
     <ul id="checks" class="checks">
       <li id="chk-robot">Robot: …</li>
@@ -36,7 +39,7 @@
     <p class="muted small">
       Keys: <b>C</b>/<b>D</b> vote · <b>1–4</b> fake expression (happy, neutral, doubtful, surprised),
       <b>0</b> back to camera · <b>E</b> hide/show self-view · <b>T</b> type as participant ·
-      <b>Shift+Q</b> abort
+      <b>V</b> end the chat now · <b>Shift+Q</b> abort
     </p>
   </section>
 
@@ -45,7 +48,7 @@
     <header>
       <div id="round">Round 1 / 5</div>
       <div class="scores">
-        <span>You <b id="score-human">0</b></span>
+        <span>You <b id="score-human">0</b><small class="goal"> / goal <span id="goal">24</span></small></span>
         <span><span class="robot-name">Buddy</span> <b id="score-robot">0</b></span>
       </div>
     </header>

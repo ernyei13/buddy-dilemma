@@ -2,9 +2,9 @@
 
 DD2413 Social Robotics (KTH), project and Lab 1.
 
-A participant **talks with a social robot (Misty II or Buddy) for 60 seconds**. Then both secretly vote
-**Cooperate** or **Defect** within 10 seconds, and the screen shows the result. This repeats
-for 5 rounds.
+A participant **talks with a social robot (Misty II or Buddy)** until they are ready to decide.
+Then both secretly vote **Cooperate** or **Defect** within 10 seconds, and the screen shows the
+result. This repeats for 8 rounds. The participant's goal is to score **at least 24 points**.
 
 - The robot listens (local speech recognition) and answers (local LLM).
 - It watches the person's **facial expression** (webcam) and adapts what it says and shows.
@@ -21,8 +21,23 @@ models are downloaded once, it works offline.
 
 ## The game
 
-- **8 rounds.** Round 1 has a **60 s** chat, later rounds **20 s**, then a **10 s** vote. All of
-  these, and the lie rounds, can be changed on the start screen before each session.
+- **8 rounds**, each a chat and then a **10 s** vote. All settings below, and the lie rounds,
+  can be changed on the start screen before each session.
+- **Goal:** the participant should score **at least 24 points**. The robot says so in its intro,
+  the score shows "/ goal 24", and the end screen says whether they made it. Against the robot's
+  strategy, always cooperating gives 21 points and always defecting 20, so reaching 24 means
+  deciding when to trust the robot. (A group-points goal would make cooperating the obvious
+  choice, and a "beat the robot" goal would make defecting the obvious choice.)
+- **Chat length adapts** to the conversation: round 1 lasts **30–120 s**, later rounds
+  **15–60 s**. After the minimum, the chat ends when the person says they've decided or want to
+  vote ("I'll cooperate", "I'm ready", "let's vote"), or stays silent after two nudges from the
+  robot. The same keyword rule applies in both modes. At the maximum it always ends. There is no
+  countdown during the chat.
+- **After the robot defects**, the next round opens on that defection with a fixed line, and the
+  first two LLM replies stay on that topic. In friendly mode the robot apologizes with empathy
+  and asks how they feel or whether they still trust it. In neutral mode it states the facts
+  (what it said, what it did, the points) without explaining its strategy, and asks a factual
+  question ("Did you expect that outcome?").
 - **Robot's votes:** C, D, C, C, then **copycat** (it plays what the person played the round before).
 - **Lies:** in **3 rounds per game** (default 2, 5, 7) the robot says it will do the opposite of
   what it really does.
@@ -54,7 +69,7 @@ uv run python tools/fetch_assets.py   # face model + Whisper model for offline u
 
 ```bash
 uv run pd-hri                  # mock robot: avatar + voice in the browser
-uv run pd-hri --fast           # 20 s chat for quick testing
+uv run pd-hri --fast           # short chats (10-30 s, then 5-20 s) for quick testing
 uv run pd-hri --robot misty --misty-ip 192.168.1.50   # real Misty II (see below)
 uv run pd-hri --robot buddy    # real Buddy via its Android app (see below)
 uv run pd-hri --no-llm         # scripted lines only, no Ollama needed
@@ -70,7 +85,7 @@ conversation on the right.
 
 **Keys:** `C`/`D` vote · `1`–`4` simulate happy/neutral/doubtful/surprised · `0` back to
 camera · `E` hide or show the self-view (hide it for real participants) · `T` type as the
-participant (testing without a mic) · `Shift+Q` abort.
+participant (testing without a mic) · `V` end the chat now and go to the vote · `Shift+Q` abort.
 
 ## How it works (sense → plan → act)
 
@@ -78,9 +93,9 @@ participant (testing without a mic) · `Shift+Q` abort.
  webcam ─► face.js (MediaPipe) ─► expression.py ─┐
  mic ────► voice.js (detects speech) ─► stt.py (Whisper) ─┤
                                                          ▼
- START ─► session.py: CHAT 60 s ─► VOTE 10 s ─► RESULT ─► next round
+ START ─► session.py: CHAT 15–60 s ─► VOTE 10 s ─► RESULT ─► next round
               │  robot vote = game.py strategy for the mode
-              │  reply      = llm.py (Ollama) with mode + real vote + face + time left
+              │  reply      = llm.py (Ollama) with mode + real vote + face + goal + topic
               │               (falls back to dialogue.py scripted lines)
               ▼
           Robot interface: say / face / gesture / led
@@ -88,7 +103,7 @@ participant (testing without a mic) · `Shift+Q` abort.
               └─ RemoteRobot → Buddy app over WebSocket (docs/protocol.md)
 ```
 
-During the chat Buddy replies to each thing the person says. If they stay quiet for 7 s, Buddy
+During the chat Buddy replies to each thing the person says. If they stay quiet for 6 s, Buddy
 speaks up. The mic is muted while Buddy talks so it doesn't hear itself.
 
 | File | What it does |
@@ -150,8 +165,10 @@ and the LLM all stay on the laptop.
 ## Data
 
 Each session writes `data/<date>_<participant>_<mode>.csv` with one row per round: votes,
-points, vote time, expression counts, the expression right after the reveal, and the full
-dialogue (`Buddy: … | Human: …`). The `data/` folder is git-ignored. **Never commit participant data.**
+points, vote time, chat length (`chat_s`), how often the person spoke (`human_turns`), why the
+chat ended (`chat_end`: ready / silence / max / operator), whether it opened on the robot's
+defection (`topic`), the goal and whether it was reached so far (`goal`, `goal_met`),
+expression counts, the expression right after the reveal, and the full dialogue (`Buddy: … | Human: …`). The `data/` folder is git-ignored. **Never commit participant data.**
 
 ## Development
 

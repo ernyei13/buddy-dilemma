@@ -1,7 +1,7 @@
 """All tunable study parameters in one place.
 
-The round settings (rounds, chat lengths, vote time, lie rounds) can also be changed on the
-start screen before each session.
+The round settings (rounds, chat lengths, vote time, lie rounds, point goal) can also be
+changed on the start screen before each session.
 """
 
 from __future__ import annotations
@@ -24,8 +24,14 @@ class Config:
 
     # ---- Round structure (editable on the start screen) -------------------------------------
     rounds: int = 8
-    first_chat_s: float = 60.0  # chat length in round 1
-    chat_s: float = 20.0  # chat length in every later round
+    # The chat length adapts to the conversation: it ends between the minimum and maximum
+    # as soon as the person has decided / asks to vote, or stays silent after the robot's
+    # nudges. At the maximum it always ends.
+    first_chat_min_s: float = 30.0  # round 1
+    first_chat_max_s: float = 120.0
+    chat_min_s: float = 15.0  # every later round
+    chat_max_s: float = 60.0
+    silent_nudges_to_end: int = 2  # unanswered nudges in a row that end the chat (after min)
     vote_s: float = 10.0
     result_s: float = 6.0
 
@@ -37,8 +43,13 @@ class Config:
     # the person defected.
     red_eyes_when_betrayed: bool = True
 
-    # Scripted fallback only (no LLM): seconds into the chat at which the robot speaks.
-    chat_beats: tuple[float, ...] = (0.0, 10.0, 20.0, 35.0, 50.0)
+    # Participant's objective: score at least this many points over the game. Against the
+    # robot's strategy, always cooperating gives 21 and always defecting 20 (8 rounds), so
+    # reaching 24 means deciding when to trust the robot.
+    point_goal: int = 24
+    # After the robot defected, the next round's chat is about that defection: the opening
+    # line, then this many LLM replies stay on the topic.
+    defect_topic_turns: int = 2
 
     # Conversation (all local): Ollama LLM + faster-whisper speech recognition.
     use_llm: bool = True
@@ -69,5 +80,8 @@ class Config:
     host: str = "0.0.0.0"
     port: int = 8000
 
-    def chat_seconds(self, round_no: int) -> float:
-        return self.first_chat_s if round_no == 1 else self.chat_s
+    def chat_limits(self, round_no: int) -> tuple[float, float]:
+        """(minimum, maximum) chat length in seconds for this round."""
+        if round_no == 1:
+            return self.first_chat_min_s, max(self.first_chat_min_s, self.first_chat_max_s)
+        return self.chat_min_s, max(self.chat_min_s, self.chat_max_s)
